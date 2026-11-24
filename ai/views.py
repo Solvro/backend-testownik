@@ -2,7 +2,7 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, PolymorphicProxySerializer, extend_schema, extend_schema_view
 from rest_framework import generics, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import ParseError, ValidationError
 from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
@@ -389,7 +389,14 @@ class GenerateQuizView(generics.GenericAPIView):
         },
     )
     def post(self, request):
-        serializer = self.get_serializer(data=request.data)
+        try:
+            payload = request.data
+        except ParseError:
+            return Response(
+                {"code": "invalid_request", "detail": "The request body could not be parsed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        serializer = self.get_serializer(data=payload)
         if not serializer.is_valid():
             # One 400 body for this endpoint: field errors travel under "errors".
             return Response(

@@ -13,6 +13,7 @@ from rest_framework.test import APITestCase
 
 from ai.models import AIAccountLimit, AIModel, AIUsageEvent, AIUsageScope, AIUsageSettings
 from ai.quiz_generator.chunking import chunk_by_tokens, count_tokens, plan_chunks
+from ai.quiz_generator.errors import QuizGenerationInputError
 from ai.quiz_generator.pdf_reading import read_pdf
 from ai.quiz_generator.quiz_schema import Answer, Question, Quiz
 from users.models import AccountLevel, AccountType, User, UserSettings
@@ -358,6 +359,13 @@ class QuizGenerationAPITests(APITestCase):
         self.assertEqual(response.data["code"], "invalid_request")
         self.assertIn("pdf_file", response.data["errors"])
 
+    def test_unparseable_multipart_body_uses_the_endpoint_error_shape(self):
+        response = self.client.post(URL, b"not multipart", content_type="multipart/form-data")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["code"], "invalid_request")
+        self.create.assert_not_called()
+
     def test_invalid_field_uses_the_endpoint_error_shape(self):
         response = self.post(question_count=0)
 
@@ -627,11 +635,59 @@ class PDFReadingLimitTests(SimpleTestCase):
 
         self.assertIn("Fotosynteza", text)
 
-    @patch("ai.quiz_generator.pdf_reading.MAX_SKIPPED_PAGES", 1)
-    def test_extraction_stops_after_too_many_unreadable_pages(self):
-        dense = b"BT ET\n" + b"0 0 m 1 1 l S\n" * 20_000
+    @patch("ai.quiz_generator.pdf_reading.MAX_EXTRACTION_SECONDS", 0.5)
+    @patch("ai.quiz_generator.pdf_reading.EXTRACTION_KILL_GRACE_SECONDS", 1)
+    def test_work_before_the_first_operator_is_killed_at_the_deadline(self):
+        start = time.monotonic()
 
-        with patch.dict("ai.quiz_generator.pdf_reading.PDF_LIMITS", {"stream_parsing_work_maximum_count": 10_000}):
-            text = read_pdf(io.BytesIO(make_pdf(dense, dense, dense, "Fotosynteza zachodzi w chloroplastach.")))
+        with self.assertRaises(QuizGenerationInputError) as raised:
+            read_pdf(io.BytesIO(font_table_pdf(font_refs=5000)))
 
-        self.assertEqual(text, "")
+        self.assertEqual(raised.exception.code, "pdf_too_complex")
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_readable_pdf_after_a_killed_extraction_still_works(self):
+        with (
+            patch("ai.quiz_generator.pdf_reading.MAX_EXTRACTION_SECONDS", 0.5),
+            patch("ai.quiz_generator.pdf_reading.EXTRACTION_KILL_GRACE_SECONDS", 1),
+            self.assertRaises(QuizGenerationInputError),
+        ):
+            read_pdf(io.BytesIO(font_table_pdf(font_refs=5000)))
+
+        self.assertIn("Fotosynteza", read_pdf(io.BytesIO(make_pdf("Fotosynteza zachodzi w chloroplastach."))))
+
+    def test_page_with_non_dictionary_resources_is_read_as_empty(self):
+        page = make_pdf("Fotosynteza zachodzi w chloroplastach.").replace(
+            b"/Resources << /Font << /F1 3 0 R >> >>", b"/Resources null", 1
+        )
+
+        self.assertEqual(read_pdf(io.BytesIO(page)), "")
+
+
+def font_table_pdf(*, font_refs: int) -> bytes:
+    """A small PDF whose page lists one CID font many times; pypdf builds its 100k-entry width table per name."""
+    fonts = b" ".join(b"/F%d 4 0 R" % index for index in range(font_refs))
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << "
+        + fonts
+        + b" >> >> /Contents 6 0 R >>",
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [5 0 R] >>",
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X "
+        b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
+        b"/W [0 65535 500 65536 99998 500] >>",
+        b"<< /Length 22 >>\nstream\nBT /F0 12 Tf (a) Tj ET\nendstream",
+    ]
+    output = io.BytesIO()
+    output.write(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(output.tell())
+        output.write(b"%d 0 obj\n%s\nendobj\n" % (number, body))
+    xref = output.tell()
+    output.write(b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1))
+    for offset in offsets:
+        output.write(b"%010d 00000 n \n" % offset)
+    output.write(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref))
+    return output.getvalue()
