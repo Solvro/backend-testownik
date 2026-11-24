@@ -18,6 +18,7 @@ from .views import (
     InternalQuotaCheckView,
     InternalUsageReportView,
     MyUsageView,
+    QuizGenerationJobView,
 )
 
 router = SimpleRouter()
@@ -39,5 +40,6 @@ urlpatterns = [
     path("ai/usage/admin/users/<uuid:user_id>/events/", AdminUserEventsView.as_view(), name="ai_admin_user_events"),
     path("ai/usage/admin/settings/", AdminSettingsView.as_view(), name="ai_admin_settings"),
     path("ai/quiz-generation/", GenerateQuizView.as_view(), name="ai_quiz_generation"),
+    path("ai/quiz-generation/<uuid:job_id>/", QuizGenerationJobView.as_view(), name="ai_quiz_generation_job"),
     path("", include(router.urls)),
 ]

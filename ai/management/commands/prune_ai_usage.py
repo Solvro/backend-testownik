@@ -8,12 +8,15 @@ from django.utils import timezone
 from ai.models import (
     AIChatConversation,
     AIFallbackGrant,
+    AIQuizGenerationJob,
     AIUsageDailyAggregate,
     AIUsageEvent,
 )
 
 DEFAULT_USAGE_RETENTION_DAYS = 90
 DEFAULT_CHAT_HISTORY_RETENTION_DAYS = 180
+# Generated quizzes are meant to be saved as quizzes right away; the job row is only a hand-off.
+DEFAULT_QUIZ_GENERATION_RETENTION_DAYS = 7
 PRUNE_ADVISORY_LOCK_ID = 0x41495553414745
 
 AGGREGATE_TOTAL_FIELDS = (
@@ -91,11 +94,19 @@ class Command(BaseCommand):
             default=DEFAULT_CHAT_HISTORY_RETENTION_DAYS,
             help=f"Delete chat history older than this many days (default: {DEFAULT_CHAT_HISTORY_RETENTION_DAYS}).",
         )
+        parser.add_argument(
+            "--quiz-generation-retention-days",
+            type=int,
+            default=DEFAULT_QUIZ_GENERATION_RETENTION_DAYS,
+            help="Delete finished quiz generation jobs older than this many days "
+            f"(default: {DEFAULT_QUIZ_GENERATION_RETENTION_DAYS}).",
+        )
 
     def handle(self, *args, **options):
         usage_retention_days = options["usage_retention_days"]
         chat_history_retention_days = options["chat_history_retention_days"]
-        if usage_retention_days < 1 or chat_history_retention_days < 1:
+        quiz_generation_retention_days = options["quiz_generation_retention_days"]
+        if min(usage_retention_days, chat_history_retention_days, quiz_generation_retention_days) < 1:
             raise CommandError("Retention periods must be positive numbers of days.")
         today = timezone.localdate()
         usage_cutoff_date = today - timedelta(days=usage_retention_days)
@@ -116,10 +127,14 @@ class Command(BaseCommand):
         chat_cutoff = timezone.now() - timedelta(days=chat_history_retention_days)
         chat_rows = AIChatConversation.objects.filter(updated_at__lt=chat_cutoff)
         grant_rows = AIFallbackGrant.objects.filter(issued_at__lt=usage_cutoff)
+        job_rows = AIQuizGenerationJob.objects.filter(
+            created_at__lt=timezone.now() - timedelta(days=quiz_generation_retention_days)
+        ).exclude(status__in=AIQuizGenerationJob.ACTIVE_STATUSES)
         if options["dry_run"]:
             self.stdout.write(
                 f"Would roll up {old_events.count()} events into {rows.count()} rows, "
-                f"prune {chat_rows.count()} conversations, and prune {grant_rows.count()} fallback grants."
+                f"prune {chat_rows.count()} conversations, {grant_rows.count()} fallback grants "
+                f"and {job_rows.count()} quiz generation jobs."
             )
             return
         with transaction.atomic():
@@ -128,11 +143,14 @@ class Command(BaseCommand):
             _, deleted_events = old_events.delete()
             _, deleted_chats = chat_rows.delete()
             _, deleted_grants = grant_rows.delete()
+            _, deleted_jobs = job_rows.delete()
             event_count = deleted_events.get(AIUsageEvent._meta.label, 0)
             chat_count = deleted_chats.get(AIChatConversation._meta.label, 0)
             grant_count = deleted_grants.get(AIFallbackGrant._meta.label, 0)
+            job_count = deleted_jobs.get(AIQuizGenerationJob._meta.label, 0)
         self.stdout.write(
             self.style.SUCCESS(
-                f"Pruned {event_count} event rows, {chat_count} chat rows, and {grant_count} fallback grants."
+                f"Pruned {event_count} event rows, {chat_count} chat rows, {grant_count} fallback grants "
+                f"and {job_count} quiz generation jobs."
             )
         )

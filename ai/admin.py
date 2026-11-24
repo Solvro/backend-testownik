@@ -7,6 +7,7 @@ from .models import (
     AIChatConversation,
     AIChatMessage,
     AIModel,
+    AIQuizGenerationJob,
     AIUsageDailyAggregate,
     AIUsageEvent,
     AIUsageSettings,
@@ -156,3 +157,18 @@ class AIReadOnlyAdmin(ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+@admin.register(AIQuizGenerationJob)
+class AIQuizGenerationJobAdmin(AIReadOnlyAdmin):
+    list_display = ("id", "user", "status", "stage", "progress", "model", "error_code", "created_at", "finished_at")
+    list_filter = ("status", "stage", "error_code")
+    search_fields = ("id", "user__email")
+    exclude = ("pdf", "result")
+    readonly_fields = tuple(
+        field.name for field in AIQuizGenerationJob._meta.fields if field.name not in {"pdf", "result"}
+    )
+    list_select_related = ("user", "model")
+
+    def has_delete_permission(self, request, obj=None):
+        return request.user.is_superuser

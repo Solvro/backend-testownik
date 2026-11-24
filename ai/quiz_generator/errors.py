@@ -23,3 +23,11 @@ class QuizGenerationQuotaExceeded(Exception):
     def __init__(self, decision: dict):
         self.decision = decision
         super().__init__(decision.get("exceeded_window") or "quota_exceeded")
+
+
+class QuizGenerationInProgress(QuizGenerationError):
+    status_code = 409
+
+    def __init__(self, job_id):
+        self.job_id = job_id
+        super().__init__("generation_in_progress", "A quiz is already being generated. Wait for it to finish.")

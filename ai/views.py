@@ -16,13 +16,14 @@ from .models import (
     AIAccountLimit,
     AIChatConversation,
     AIModel,
+    AIQuizGenerationJob,
     AIUsageEvent,
     AIUsageSettings,
     AIUserLimitOverride,
 )
 from .permissions import CanManageAILimits, HasAIStatsPermission
-from .quiz_generator.errors import QuizGenerationError, QuizGenerationQuotaExceeded
-from .quiz_generator.service import generate_quiz_from_pdf
+from .quiz_generator.errors import QuizGenerationError, QuizGenerationInProgress, QuizGenerationQuotaExceeded
+from .quiz_generator.service import start_quiz_generation
 from .selectors import get_admin_stats, get_admin_users
 from .serializers import (
     AdminPermissionsSerializer,
@@ -41,12 +42,14 @@ from .serializers import (
     AIUserLimitOverrideResponseSerializer,
     AIUserLimitOverrideSerializer,
     AvailableAIModelsSerializer,
-    GeneratedQuizSerializer,
     GenerateQuizFromPDFSerializer,
     InternalQuotaCheckSerializer,
     InternalUsageReportSerializer,
     MyUsageQuerySerializer,
     QuizGenerationErrorSerializer,
+    QuizGenerationInProgressSerializer,
+    QuizGenerationJobSerializer,
+    QuizGenerationJobSummarySerializer,
     QuotaDecisionSerializer,
     ThrottledSerializer,
     UsageReportResultSerializer,
@@ -367,24 +370,39 @@ class QuizGenerationThrottle(UserRateThrottle):
 
 
 class GenerateQuizView(generics.GenericAPIView):
+    """Queue a quiz generation from a PDF (POST) or list your recent generations (GET)."""
+
     permission_classes = (IsAuthenticated,)
     serializer_class = GenerateQuizFromPDFSerializer
     parser_classes = (MultiPartParser, FormParser)
-    throttle_classes = (QuizGenerationThrottle,)
+    queryset = AIQuizGenerationJob.objects.none()  # For the schema; requests filter by user below.
+    recent_jobs = 20
+
+    def get_throttles(self):
+        # Polling is cheap; only starting a generation is limited.
+        return [QuizGenerationThrottle()] if self.request.method == "POST" else []
+
+    @extend_schema(responses={status.HTTP_200_OK: QuizGenerationJobSummarySerializer(many=True)})
+    def get(self, request):
+        jobs = AIQuizGenerationJob.objects.filter(user=request.user).defer("pdf", "result")[: self.recent_jobs]
+        return Response(QuizGenerationJobSummarySerializer(jobs, many=True).data)
 
     @extend_schema(
         request={"multipart/form-data": GenerateQuizFromPDFSerializer},
         responses={
-            status.HTTP_200_OK: GeneratedQuizSerializer,
+            status.HTTP_202_ACCEPTED: QuizGenerationJobSerializer,
             status.HTTP_400_BAD_REQUEST: QuizGenerationErrorSerializer,
             status.HTTP_403_FORBIDDEN: QuizGenerationErrorSerializer,
-            status.HTTP_409_CONFLICT: QuotaDecisionSerializer,
+            status.HTTP_409_CONFLICT: PolymorphicProxySerializer(
+                component_name="QuizGenerationConflict",
+                serializers=[QuizGenerationInProgressSerializer, QuotaDecisionSerializer],
+                resource_type_field_name=None,
+            ),
             status.HTTP_429_TOO_MANY_REQUESTS: PolymorphicProxySerializer(
                 component_name="QuizGenerationTooManyRequests",
                 serializers=[QuotaDecisionSerializer, ThrottledSerializer],
                 resource_type_field_name=None,
             ),
-            status.HTTP_502_BAD_GATEWAY: QuizGenerationErrorSerializer,
             status.HTTP_503_SERVICE_UNAVAILABLE: QuizGenerationErrorSerializer,
         },
     )
@@ -406,11 +424,12 @@ class GenerateQuizView(generics.GenericAPIView):
         data = serializer.validated_data
 
         try:
-            quiz = generate_quiz_from_pdf(
+            job = start_quiz_generation(
                 user=request.user,
                 pdf_file=data["pdf_file"],
                 question_count=data["question_count"],
                 difficulty=data["difficulty"],
+                model=data.get("model") or None,
             )
         except AIUsageAccessDenied as error:
             return Response({"code": error.code}, status=status.HTTP_403_FORBIDDEN)
@@ -421,6 +440,22 @@ class GenerateQuizView(generics.GenericAPIView):
                 else status.HTTP_429_TOO_MANY_REQUESTS
             )
             return Response(QuotaDecisionSerializer(error.decision).data, status=response_status)
+        except QuizGenerationInProgress as error:
+            return Response(
+                {"code": error.code, "detail": error.message, "job_id": error.job_id}, status=error.status_code
+            )
         except QuizGenerationError as error:
             return Response({"code": error.code, "detail": error.message}, status=error.status_code)
-        return Response(GeneratedQuizSerializer(quiz).data, status=status.HTTP_200_OK)
+        job.refresh_from_db()  # Inline task backends may already have finished it.
+        return Response(QuizGenerationJobSerializer(job).data, status=status.HTTP_202_ACCEPTED)
+
+
+class QuizGenerationJobView(generics.RetrieveAPIView):
+    """Poll one of your quiz generations for its stage, progress and result."""
+
+    permission_classes = (IsAuthenticated,)
+    serializer_class = QuizGenerationJobSerializer
+    lookup_url_kwarg = "job_id"
+
+    def get_queryset(self):
+        return AIQuizGenerationJob.objects.filter(user=self.request.user).defer("pdf")

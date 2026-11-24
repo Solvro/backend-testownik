@@ -2,6 +2,7 @@ from decimal import Decimal
 
 from django.db import transaction
 from django.db.models import Max
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from quizzes.models import QuestionType
@@ -12,6 +13,7 @@ from .models import (
     AIChatMessage,
     AIModel,
     AIProvider,
+    AIQuizGenerationJob,
     AIUsageEvent,
     AIUsageScope,
     AIUsageSettings,
@@ -495,6 +497,13 @@ class GenerateQuizFromPDFSerializer(serializers.Serializer):
     pdf_file = serializers.FileField(allow_empty_file=False)
     question_count = serializers.IntegerField(min_value=1, max_value=MAX_GENERATED_QUESTIONS, default=10)
     difficulty = serializers.ChoiceField(choices=("easy", "medium", "hard"), default="medium")
+    model = serializers.CharField(
+        max_length=100,
+        required=False,
+        allow_blank=True,
+        help_text="Silver and gold accounts only: an OpenAI model id from /api/ai/models/. "
+        "Defaults to the saved model preference; other accounts always use the default model.",
+    )
 
     def validate_pdf_file(self, value):
         if value.size > MAX_PDF_SIZE_BYTES:
@@ -538,3 +547,52 @@ class QuizGenerationErrorSerializer(serializers.Serializer):
 
 class ThrottledSerializer(serializers.Serializer):
     detail = serializers.CharField()
+
+
+class QuizGenerationJobErrorSerializer(serializers.Serializer):
+    code = serializers.CharField()
+    message = serializers.CharField()
+    quota = QuotaDecisionSerializer(allow_null=True, help_text="The quota decision when code is quota_exceeded.")
+
+
+class QuizGenerationJobSerializer(serializers.ModelSerializer):
+    model = serializers.CharField(source="model_id", allow_null=True)
+    error = serializers.SerializerMethodField()
+    result = GeneratedQuizSerializer(allow_null=True, help_text="The generated quiz once status is succeeded.")
+
+    class Meta:
+        model = AIQuizGenerationJob
+        fields = (
+            "id",
+            "status",
+            "stage",
+            "progress",
+            "calls_done",
+            "calls_total",
+            "question_count",
+            "difficulty",
+            "model",
+            "pdf_name",
+            "created_at",
+            "started_at",
+            "finished_at",
+            "error",
+            "result",
+        )
+        read_only_fields = fields
+
+    @extend_schema_field(QuizGenerationJobErrorSerializer(allow_null=True))
+    def get_error(self, job):
+        if job.status != AIQuizGenerationJob.Status.FAILED:
+            return None
+        return {"code": job.error_code, "message": job.error_message, "quota": job.error_details}
+
+
+class QuizGenerationJobSummarySerializer(QuizGenerationJobSerializer):
+    class Meta(QuizGenerationJobSerializer.Meta):
+        fields = tuple(field for field in QuizGenerationJobSerializer.Meta.fields if field != "result")
+        read_only_fields = fields
+
+
+class QuizGenerationInProgressSerializer(QuizGenerationErrorSerializer):
+    job_id = serializers.UUIDField()
