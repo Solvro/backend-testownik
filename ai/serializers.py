@@ -14,12 +14,19 @@ from .models import (
     AIModel,
     AIProvider,
     AIQuizGenerationJob,
+    AIQuizGenerationSource,
     AIUsageEvent,
     AIUsageScope,
     AIUsageSettings,
     AIUserLimitOverride,
 )
-from .quiz_generator.pdf_reading import MAX_PDF_SIZE_BYTES, MAX_PDF_SIZE_MB
+from .quiz_generator.pdf_reading import (
+    MAX_PDF_FILES,
+    MAX_PDF_SIZE_BYTES,
+    MAX_PDF_SIZE_MB,
+    MAX_TOTAL_PDF_SIZE_BYTES,
+    MAX_TOTAL_PDF_SIZE_MB,
+)
 
 MAX_GENERATED_QUESTIONS = 50
 
@@ -494,7 +501,13 @@ class AdminStatsSerializer(serializers.Serializer):
 
 
 class GenerateQuizFromPDFSerializer(serializers.Serializer):
-    pdf_file = serializers.FileField(allow_empty_file=False)
+    pdf_files = serializers.ListField(
+        child=serializers.FileField(allow_empty_file=False),
+        min_length=1,
+        max_length=MAX_PDF_FILES,
+        help_text=f"1–{MAX_PDF_FILES} PDFs, each at most {MAX_PDF_SIZE_MB} MB and {MAX_TOTAL_PDF_SIZE_MB} MB together. "
+        "Repeat the field to send several files.",
+    )
     question_count = serializers.IntegerField(min_value=1, max_value=MAX_GENERATED_QUESTIONS, default=10)
     difficulty = serializers.ChoiceField(choices=("easy", "medium", "hard"), default="medium")
     model = serializers.CharField(
@@ -505,10 +518,13 @@ class GenerateQuizFromPDFSerializer(serializers.Serializer):
         "Defaults to the saved model preference; other accounts always use the default model.",
     )
 
-    def validate_pdf_file(self, value):
-        if value.size > MAX_PDF_SIZE_BYTES:
-            raise serializers.ValidationError(f"The PDF must be at most {MAX_PDF_SIZE_MB} MB.")
-        return value
+    def validate_pdf_files(self, files):
+        for upload in files:
+            if upload.size > MAX_PDF_SIZE_BYTES:
+                raise serializers.ValidationError(f"{upload.name} is larger than {MAX_PDF_SIZE_MB} MB.")
+        if sum(upload.size for upload in files) > MAX_TOTAL_PDF_SIZE_BYTES:
+            raise serializers.ValidationError(f"The PDFs must be at most {MAX_TOTAL_PDF_SIZE_MB} MB together.")
+        return files
 
 
 class GeneratedAnswerSerializer(serializers.Serializer):
@@ -555,8 +571,16 @@ class QuizGenerationJobErrorSerializer(serializers.Serializer):
     quota = QuotaDecisionSerializer(allow_null=True, help_text="The quota decision when code is quota_exceeded.")
 
 
+class QuizGenerationSourceSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = AIQuizGenerationSource
+        fields = ("name", "size")
+        read_only_fields = fields
+
+
 class QuizGenerationJobSerializer(serializers.ModelSerializer):
     model = serializers.CharField(source="model_id", allow_null=True)
+    files = QuizGenerationSourceSerializer(source="sources", many=True, read_only=True)
     error = serializers.SerializerMethodField()
     result = GeneratedQuizSerializer(allow_null=True, help_text="The generated quiz once status is succeeded.")
 
@@ -567,12 +591,14 @@ class QuizGenerationJobSerializer(serializers.ModelSerializer):
             "status",
             "stage",
             "progress",
+            "files_done",
+            "files_total",
             "calls_done",
             "calls_total",
             "question_count",
             "difficulty",
             "model",
-            "pdf_name",
+            "files",
             "created_at",
             "started_at",
             "finished_at",

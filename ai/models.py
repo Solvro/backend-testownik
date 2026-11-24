@@ -325,16 +325,14 @@ class AIQuizGenerationJob(models.Model):
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.QUEUED)
     stage = models.CharField(max_length=20, choices=Stage.choices, default=Stage.QUEUED)
     progress = models.PositiveSmallIntegerField(default=0)
+    files_total = models.PositiveSmallIntegerField(default=0)
+    files_done = models.PositiveSmallIntegerField(default=0)
     calls_total = models.PositiveSmallIntegerField(default=0)
     calls_done = models.PositiveSmallIntegerField(default=0)
     question_count = models.PositiveSmallIntegerField()
     difficulty = models.CharField(max_length=10)
     requested_model = models.CharField(max_length=100, blank=True)
     model = models.ForeignKey(AIModel, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
-    pdf_name = models.CharField(max_length=255, blank=True)
-    pdf_size = models.PositiveIntegerField(default=0)
-    # Held only until the worker has read the text; cleared before generation starts.
-    pdf = models.BinaryField(null=True, blank=True, editable=False)
     result = models.JSONField(null=True, blank=True)
     error_code = models.CharField(max_length=50, blank=True)
     error_message = models.TextField(blank=True)
@@ -358,3 +356,21 @@ class AIQuizGenerationJob(models.Model):
 
     def __str__(self):
         return f"{self.user_id}:{self.id}:{self.status}"
+
+
+class AIQuizGenerationSource(models.Model):
+    """One uploaded PDF of a quiz generation job."""
+
+    job = models.ForeignKey(AIQuizGenerationJob, on_delete=models.CASCADE, related_name="sources")
+    order = models.PositiveSmallIntegerField()
+    name = models.CharField(max_length=255, blank=True)
+    size = models.PositiveIntegerField()
+    # Held only until the worker has read the text; cleared before generation starts.
+    data = models.BinaryField(null=True, blank=True, editable=False)
+
+    class Meta:
+        ordering = ("job", "order")
+        constraints = [models.UniqueConstraint(fields=("job", "order"), name="unique_ai_quiz_source_order")]
+
+    def __str__(self):
+        return f"{self.job_id}:{self.order}:{self.name}"

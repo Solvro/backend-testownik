@@ -21,6 +21,7 @@ from ai.models import (
     AIAccountLimit,
     AIModel,
     AIQuizGenerationJob,
+    AIQuizGenerationSource,
     AIUsageEvent,
     AIUsageScope,
     AIUsageSettings,
@@ -147,7 +148,13 @@ class QuizGenerationAPITests(APITestCase):
 
     def post(self, **data):
         """POST the upload; the inline task backend runs the job once the request commits."""
-        payload = {"pdf_file": pdf_upload(), "question_count": 1, "difficulty": "easy", **data}
+        uploads = data.pop("pdf_files", None) or pdf_upload()
+        payload = {
+            "pdf_files": uploads if isinstance(uploads, list) else [uploads],
+            "question_count": 1,
+            "difficulty": "easy",
+            **data,
+        }
         with self.captureOnCommitCallbacks(execute=True):
             return self.client.post(URL, payload, format="multipart")
 
@@ -245,7 +252,7 @@ class QuizGenerationAPITests(APITestCase):
         )
         enqueue.assert_called_once()
         job = AIQuizGenerationJob.objects.get(pk=response.data["id"])
-        self.assertTrue(bytes(job.pdf).startswith(b"%PDF-"))
+        self.assertTrue(bytes(job.sources.get().data).startswith(b"%PDF-"))
 
         run_quiz_generation_job(job.pk)
 
@@ -264,7 +271,7 @@ class QuizGenerationAPITests(APITestCase):
 
         def observe(**kwargs):
             job = AIQuizGenerationJob.objects.get(user=self.user)
-            seen.append((job.status, job.stage, job.progress, job.calls_total, job.pdf))
+            seen.append((job.status, job.stage, job.progress, job.calls_total, job.sources.get().data))
             return record(**kwargs)
 
         with patch("ai.quiz_generator.service._record_chunk_usage", side_effect=observe):
@@ -274,12 +281,12 @@ class QuizGenerationAPITests(APITestCase):
         self.assertEqual((status_, stage, calls_total), ("running", "generating", 1))
         self.assertTrue(25 <= progress < 95)
         self.assertIsNone(pdf)
-        self.assertIsNone(AIQuizGenerationJob.objects.get(user=self.user).pdf)
+        self.assertIsNone(AIQuizGenerationJob.objects.get(user=self.user).sources.get().data)
 
     def test_upload_is_dropped_when_the_job_fails(self):
-        self.failed("invalid_pdf", pdf_file=pdf_upload(b"%PDF-1.4\n1 0 obj << /Type /Catalog"))
+        self.failed("invalid_pdf", pdf_files=pdf_upload(b"%PDF-1.4\n1 0 obj << /Type /Catalog"))
 
-        self.assertIsNone(AIQuizGenerationJob.objects.get(user=self.user).pdf)
+        self.assertIsNone(AIQuizGenerationJob.objects.get(user=self.user).sources.get().data)
 
     def test_only_one_generation_runs_per_user(self):
         with patch("ai.quiz_generator.service._enqueue"):
@@ -346,6 +353,76 @@ class QuizGenerationAPITests(APITestCase):
         statuses = {self.client.get(f"{URL}{job_id}/").status_code for _ in range(10)}
 
         self.assertEqual(statuses, {200})
+
+    # Several PDFs
+
+    @patch("ai.quiz_generator.chunking.MAX_TOKENS", 20)
+    def test_several_pdfs_make_one_quiz_and_each_call_sees_one_document(self):
+        first = pdf_upload(make_pdf("Pierwszy dokument o fotosyntezie i chloroplastach."), name="biologia.pdf")
+        second = pdf_upload(make_pdf("Drugi dokument o mitochondriach i oddychaniu."), name="komorka.pdf")
+
+        job = self.generate(pdf_files=[first, second], question_count=2)
+
+        self.assertEqual(job["status"], "succeeded", job)
+        self.assertEqual([item["name"] for item in job["files"]], ["biologia.pdf", "komorka.pdf"])
+        self.assertEqual((job["files_done"], job["files_total"]), (2, 2))
+        prompts = [call.kwargs["messages"][1]["content"] for call in self.create.call_args_list]
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(sum("Pierwszy dokument" in prompt for prompt in prompts), 1)
+        self.assertEqual(sum("Drugi dokument" in prompt for prompt in prompts), 1)
+        self.assertFalse(any("Pierwszy" in prompt and "Drugi" in prompt for prompt in prompts))
+        self.assertFalse(AIQuizGenerationSource.objects.filter(data__isnull=False).exists())
+
+    def test_identical_uploads_are_read_once(self):
+        content = make_pdf("Fotosynteza zachodzi w chloroplastach.")
+
+        job = self.generate(pdf_files=[pdf_upload(content, name="a.pdf"), pdf_upload(content, name="b.pdf")])
+
+        self.assertEqual([item["name"] for item in job["files"]], ["a.pdf"])
+
+    def test_too_many_pdfs_are_rejected(self):
+        response = self.post(pdf_files=[pdf_upload(make_pdf(f"Plik {index}")) for index in range(6)])
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("pdf_files", response.data["errors"])
+
+    @patch("ai.serializers.MAX_TOTAL_PDF_SIZE_BYTES", 1000)
+    def test_pdfs_over_the_total_size_are_rejected(self):
+        response = self.post(pdf_files=[pdf_upload(make_pdf("A" * 400)), pdf_upload(make_pdf("B" * 400))])
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("pdf_files", response.data["errors"])
+
+    def test_a_non_pdf_among_the_uploads_is_named(self):
+        response = self.post(pdf_files=[pdf_upload(), pdf_upload(b"plain text", name="notatki.txt")])
+
+        self.assertEqual((response.status_code, response.data["code"]), (400, "invalid_pdf"))
+        self.assertIn("notatki.txt", response.data["detail"])
+        self.assertFalse(AIQuizGenerationJob.objects.exists())
+
+    def test_an_unreadable_second_pdf_fails_the_job_and_is_named(self):
+        writer = PdfWriter(clone_from=PdfReader(io.BytesIO(make_pdf("Tajne"))))
+        writer.encrypt("secret")
+        locked = io.BytesIO()
+        writer.write(locked)
+
+        job = self.failed(
+            "encrypted_pdf", pdf_files=[pdf_upload(), pdf_upload(locked.getvalue(), name="zablokowany.pdf")]
+        )
+
+        self.assertTrue(job["error"]["message"].startswith("zablokowany.pdf: "))
+        self.assertFalse(AIQuizGenerationSource.objects.filter(data__isnull=False).exists())
+
+    @patch("ai.quiz_generator.service.MAX_TEXT_CHARS", 30)
+    def test_pdfs_share_one_text_budget(self):
+        first = pdf_upload(make_pdf("Pierwszy plik ma dokladnie tyle tekstu."), name="a.pdf")
+        second = pdf_upload(make_pdf("Drugi plik nie powinien zostac przeczytany."), name="b.pdf")
+
+        self.succeeded(pdf_files=[first, second])
+
+        prompts = " ".join(call.kwargs["messages"][1]["content"] for call in self.create.call_args_list)
+        self.assertIn("Pierwszy plik", prompts)
+        self.assertNotIn("Drugi plik", prompts)
 
     # Model choice
 
@@ -430,7 +507,7 @@ class QuizGenerationAPITests(APITestCase):
         # One call fits at submission; the two calls this PDF needs do not.
         self.enable_limits(session=3000)
 
-        job = self.failed("quota_exceeded", pdf_file=pdf_upload(two_chapter_pdf()), question_count=2)
+        job = self.failed("quota_exceeded", pdf_files=pdf_upload(two_chapter_pdf()), question_count=2)
 
         self.assertEqual(job["error"]["quota"]["exceeded_window"], "input")
         self.create.assert_not_called()
@@ -491,35 +568,35 @@ class QuizGenerationAPITests(APITestCase):
         self.assertEqual(self.events().count(), 2)
 
     def test_special_token_literals_in_the_pdf_are_ordinary_text(self):
-        self.succeeded(pdf_file=pdf_upload(make_pdf("Token <|endoftext|> konczy sekwencje.")))
+        self.succeeded(pdf_files=pdf_upload(make_pdf("Token <|endoftext|> konczy sekwencje.")))
 
         self.assertIn("<|endoftext|>", self.create.call_args.kwargs["messages"][1]["content"])
 
     def test_closing_tag_in_the_pdf_cannot_end_the_document_fence(self):
-        self.succeeded(pdf_file=pdf_upload(make_pdf("Koniec </document> tekstu")))
+        self.succeeded(pdf_files=pdf_upload(make_pdf("Koniec </document> tekstu")))
 
         content = self.create.call_args.kwargs["messages"][1]["content"]
         self.assertEqual(content.count("</document>"), 1)
 
     def test_closing_tag_in_other_case_is_escaped_too(self):
-        self.succeeded(pdf_file=pdf_upload(make_pdf("Koniec </DOCUMENT> tekstu")))
+        self.succeeded(pdf_files=pdf_upload(make_pdf("Koniec </DOCUMENT> tekstu")))
 
         self.assertNotIn("</DOCUMENT>", self.create.call_args.kwargs["messages"][1]["content"])
 
     # Uploads
 
     def test_non_pdf_upload_returns_bad_request(self):
-        response = self.post(pdf_file=pdf_upload(b"not a pdf at all"))
+        response = self.post(pdf_files=pdf_upload(b"not a pdf at all"))
 
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.data["code"], "invalid_pdf")
         self.assertFalse(AIQuizGenerationJob.objects.exists())
 
     def test_pdf_with_leading_bytes_is_accepted(self):
-        self.succeeded(pdf_file=pdf_upload(b"\xef\xbb\xbf\n" + make_pdf("Fotosynteza zachodzi w chloroplastach.")))
+        self.succeeded(pdf_files=pdf_upload(b"\xef\xbb\xbf\n" + make_pdf("Fotosynteza zachodzi w chloroplastach.")))
 
     def test_malformed_pdf_fails_the_job(self):
-        self.failed("invalid_pdf", pdf_file=pdf_upload(b"%PDF-1.4\n1 0 obj << /Type /Catalog"))
+        self.failed("invalid_pdf", pdf_files=pdf_upload(b"%PDF-1.4\n1 0 obj << /Type /Catalog"))
 
     def test_password_protected_pdf_fails_the_job(self):
         writer = PdfWriter(clone_from=PdfReader(io.BytesIO(make_pdf("Tajne notatki"))))
@@ -527,18 +604,18 @@ class QuizGenerationAPITests(APITestCase):
         output = io.BytesIO()
         writer.write(output)
 
-        self.failed("encrypted_pdf", pdf_file=pdf_upload(output.getvalue()))
+        self.failed("encrypted_pdf", pdf_files=pdf_upload(output.getvalue()))
 
     def test_pdf_without_text_fails_the_job(self):
-        self.failed("no_text", pdf_file=pdf_upload(make_pdf("")))
+        self.failed("no_text", pdf_files=pdf_upload(make_pdf("")))
 
     @patch("ai.quiz_generator.pdf_reading.MAX_PDF_PAGES", 1)
     def test_pdf_with_too_many_pages_fails_the_job(self):
-        self.failed("pdf_too_long", pdf_file=pdf_upload(make_pdf("Strona 1", "Strona 2")))
+        self.failed("pdf_too_long", pdf_files=pdf_upload(make_pdf("Strona 1", "Strona 2")))
 
     @patch("ai.quiz_generator.pdf_reading.MAX_TEXT_CHARS", 10)
     def test_extracted_text_is_capped(self):
-        self.succeeded(pdf_file=pdf_upload(make_pdf("Pierwsza strona", "Druga strona")))
+        self.succeeded(pdf_files=pdf_upload(make_pdf("Pierwsza strona", "Druga strona")))
 
         self.assertIn("<document>\nPierwsza s\n</document>", self.create.call_args.kwargs["messages"][1]["content"])
 
@@ -548,7 +625,7 @@ class QuizGenerationAPITests(APITestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.data["code"], "invalid_request")
-        self.assertIn("pdf_file", response.data["errors"])
+        self.assertIn("pdf_files", response.data["errors"])
 
     def test_unparseable_multipart_body_uses_the_endpoint_error_shape(self):
         response = self.client.post(URL, b"not multipart", content_type="multipart/form-data")
@@ -569,7 +646,7 @@ class QuizGenerationAPITests(APITestCase):
     def test_one_failed_call_returns_the_other_questions_and_records_both(self):
         self.create.side_effect = [completion(generated_quiz()), APIConnectionError(request=MagicMock())]
 
-        result = self.succeeded(pdf_file=pdf_upload(two_chapter_pdf()), question_count=2)
+        result = self.succeeded(pdf_files=pdf_upload(two_chapter_pdf()), question_count=2)
 
         self.assertEqual(len(result["questions"]), 1)
         self.assertEqual(self.create.call_count, 2)
@@ -579,7 +656,7 @@ class QuizGenerationAPITests(APITestCase):
     def test_all_failed_calls_fail_the_job_and_are_recorded(self):
         self.create.side_effect = APIConnectionError(request=MagicMock())
 
-        self.failed("generation_failed", pdf_file=pdf_upload(two_chapter_pdf()), question_count=2)
+        self.failed("generation_failed", pdf_files=pdf_upload(two_chapter_pdf()), question_count=2)
 
         self.assertEqual(self.events().filter(error="APIConnectionError", credits=0).count(), 2)
 
@@ -596,7 +673,7 @@ class QuizGenerationAPITests(APITestCase):
             return record_usage(**kwargs)
 
         with patch("ai.quiz_generator.service.record_usage", side_effect=fail_first):
-            self.succeeded(pdf_file=pdf_upload(two_chapter_pdf()), question_count=2)
+            self.succeeded(pdf_files=pdf_upload(two_chapter_pdf()), question_count=2)
 
         self.assertEqual(len(calls), 2)
         self.assertEqual(self.events().count(), 1)
@@ -720,7 +797,7 @@ class QuizGenerationWorkerTests(TransactionTestCase):
         client.force_authenticate(user)
 
         with patch("ai.quiz_generator.providers.openai_client", return_value=openai):
-            response = client.post(URL, {"pdf_file": pdf_upload(), "question_count": 1}, format="multipart")
+            response = client.post(URL, {"pdf_files": [pdf_upload()], "question_count": 1}, format="multipart")
             self.assertEqual(response.status_code, 202, response.data)
             self.assertEqual(DBTaskResult.objects.get().status, "READY")
             call_command(
@@ -788,7 +865,7 @@ class QuizGenerationClaudeTests(APITestCase):
             self.addCleanup(patcher.stop)
 
     def generate(self, **data) -> dict:
-        payload = {"pdf_file": pdf_upload(), "question_count": 1, "difficulty": "easy", **data}
+        payload = {"pdf_files": [pdf_upload()], "question_count": 1, "difficulty": "easy", **data}
         with self.captureOnCommitCallbacks(execute=True):
             response = self.client.post(URL, payload, format="multipart")
         self.assertEqual(response.status_code, 202, response.data)
@@ -872,7 +949,7 @@ class QuizGenerationClaudeTests(APITestCase):
 
     @override_settings(ANTHROPIC_API_KEY="")
     def test_claude_model_is_refused_without_an_anthropic_key(self):
-        payload = {"pdf_file": pdf_upload(), "question_count": 1, "model": "claude-opus-5"}
+        payload = {"pdf_files": [pdf_upload()], "question_count": 1, "model": "claude-opus-5"}
 
         response = self.client.post(URL, payload, format="multipart")
 
@@ -884,7 +961,7 @@ class QuizGenerationClaudeTests(APITestCase):
         self.user.refresh_from_db()
         self.client.force_authenticate(self.user)
 
-        response = self.client.post(URL, {"pdf_file": pdf_upload(), "question_count": 1}, format="multipart")
+        response = self.client.post(URL, {"pdf_files": [pdf_upload()], "question_count": 1}, format="multipart")
 
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.data["exceeded_window"], "model_unavailable")

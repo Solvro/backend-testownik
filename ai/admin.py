@@ -164,10 +164,8 @@ class AIQuizGenerationJobAdmin(AIReadOnlyAdmin):
     list_display = ("id", "user", "status", "stage", "progress", "model", "error_code", "created_at", "finished_at")
     list_filter = ("status", "stage", "error_code")
     search_fields = ("id", "user__email")
-    exclude = ("pdf", "result")
-    readonly_fields = tuple(
-        field.name for field in AIQuizGenerationJob._meta.fields if field.name not in {"pdf", "result"}
-    )
+    exclude = ("result",)
+    readonly_fields = tuple(field.name for field in AIQuizGenerationJob._meta.fields if field.name != "result")
     list_select_related = ("user", "model")
 
     def has_delete_permission(self, request, obj=None):

@@ -38,6 +38,9 @@ logger = logging.getLogger(__name__)
 
 MAX_PDF_SIZE_MB = 10
 MAX_PDF_SIZE_BYTES = MAX_PDF_SIZE_MB * 1024 * 1024
+MAX_PDF_FILES = 5
+MAX_TOTAL_PDF_SIZE_MB = 25
+MAX_TOTAL_PDF_SIZE_BYTES = MAX_TOTAL_PDF_SIZE_MB * 1024 * 1024
 MAX_PDF_PAGES = 500
 # Far more text than the provider calls of one request can use; sampling only needs the whole outline.
 MAX_TEXT_CHARS = 1_000_000
@@ -214,8 +217,11 @@ def _reader_unavailable() -> QuizGenerationUnavailable:
     return QuizGenerationUnavailable("pdf_reader_unavailable", "PDF reading is temporarily unavailable.")
 
 
-def read_pdf(file_obj) -> str:
-    """Return the text of an uploaded PDF, or raise an error the user can act on."""
+def read_pdf(file_obj, max_chars: int | None = None) -> str:
+    """Return the text of an uploaded PDF, or raise an error the user can act on.
+
+    ``max_chars`` lowers the text cap, e.g. to what several uploads have left of a shared budget.
+    """
     file_obj.seek(0)
     data = file_obj.read()
     if b"%PDF-" not in data[:HEADER_SEARCH_BYTES]:
@@ -225,7 +231,7 @@ def read_pdf(file_obj) -> str:
     limits = {
         "seconds": MAX_EXTRACTION_SECONDS,
         "grace": EXTRACTION_KILL_GRACE_SECONDS,
-        "chars": MAX_TEXT_CHARS,
+        "chars": MAX_TEXT_CHARS if max_chars is None else max(0, min(max_chars, MAX_TEXT_CHARS)),
         "pages": MAX_PDF_PAGES,
         "memory": EXTRACTION_MEMORY_BYTES,
         "pypdf": dict(PDF_LIMITS),

@@ -6,6 +6,7 @@ PDF, makes the provider calls and reports its stage and progress on the row,
 which the client polls.
 """
 
+import hashlib
 import io
 import json
 import logging
@@ -17,7 +18,7 @@ from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
-from ai.models import AIQuizGenerationJob, AIUsageScope
+from ai.models import AIQuizGenerationJob, AIQuizGenerationSource, AIUsageScope
 from ai.serializers import QuotaDecisionSerializer
 from ai.services import AIUsageAccessDenied, available_models_for_user, check_quota, ensure_ai_access, record_usage
 from users.models import AccountLevel, AccountType, UserSettings
@@ -30,7 +31,7 @@ from .errors import (
     QuizGenerationProviderError,
     QuizGenerationQuotaExceeded,
 )
-from .pdf_reading import HEADER_SEARCH_BYTES, read_pdf
+from .pdf_reading import HEADER_SEARCH_BYTES, MAX_TEXT_CHARS, read_pdf
 from .prompts import PROMPT_QUIZ_GENERATOR
 from .providers import adapter_for, configured_providers, require_configured_provider
 from .quiz_generation import ChunkResult, build_prompt, build_quiz
@@ -108,34 +109,52 @@ def _model_for(job) -> str:
     return job.requested_model or settings.QUIZ_GENERATION_MODEL
 
 
+def _drop_uploads(jobs) -> None:
+    """Forget the uploaded PDFs of these jobs (a queryset or a list of ids); names and sizes stay."""
+    AIQuizGenerationSource.objects.filter(job__in=jobs, data__isnull=False).update(data=None)
+
+
 def _expire_stale_jobs(user):
     now = timezone.now()
-    Job.objects.filter(user=user, status=Status.RUNNING, updated_at__lt=now - STALE_RUNNING_AFTER).update(
-        status=Status.FAILED,
-        stage=Stage.FAILED,
-        pdf=None,
-        error_code="expired",
-        error_message="The generation stopped responding. Try again.",
-        finished_at=now,
-    )
-    Job.objects.filter(user=user, status=Status.QUEUED, updated_at__lt=now - STALE_QUEUED_AFTER).update(
-        status=Status.FAILED,
-        stage=Stage.FAILED,
-        pdf=None,
-        error_code="expired",
-        error_message="The generation did not start in time. Try again.",
-        finished_at=now,
-    )
+    for status_, threshold, message in (
+        (Status.RUNNING, STALE_RUNNING_AFTER, "The generation stopped responding. Try again."),
+        (Status.QUEUED, STALE_QUEUED_AFTER, "The generation did not start in time. Try again."),
+    ):
+        stale = list(
+            Job.objects.filter(user=user, status=status_, updated_at__lt=now - threshold).values_list("id", flat=True)
+        )
+        if stale:
+            Job.objects.filter(pk__in=stale).update(
+                status=Status.FAILED,
+                stage=Stage.FAILED,
+                error_code="expired",
+                error_message=message,
+                finished_at=now,
+                updated_at=now,
+            )
+            _drop_uploads(stale)
 
 
-def start_quiz_generation(*, user, pdf_file, question_count, difficulty, model=None) -> AIQuizGenerationJob:
-    """Validate what is cheap to validate now, store the upload and queue the job."""
+def _read_uploads(pdf_files) -> list[tuple[str, bytes]]:
+    """Read the uploads in order, check each looks like a PDF and skip exact duplicates."""
+    uploads, seen = [], set()
+    for pdf_file in pdf_files:
+        name = (getattr(pdf_file, "name", "") or "")[:255]
+        data = pdf_file.read()
+        if b"%PDF-" not in data[:HEADER_SEARCH_BYTES]:
+            raise QuizGenerationInputError("invalid_pdf", f"{name or 'The uploaded file'} is not a PDF.")
+        digest = hashlib.sha256(data).digest()
+        if digest not in seen:
+            seen.add(digest)
+            uploads.append((name, data))
+    return uploads
+
+
+def start_quiz_generation(*, user, pdf_files, question_count, difficulty, model=None) -> AIQuizGenerationJob:
+    """Validate what is cheap to validate now, store the uploads and queue the job."""
     _ensure_can_generate(user)
     requested_model = resolve_requested_model(user, model)
-
-    data = pdf_file.read()
-    if b"%PDF-" not in data[:HEADER_SEARCH_BYTES]:
-        raise QuizGenerationInputError("invalid_pdf", "The uploaded file is not a PDF.")
+    uploads = _read_uploads(pdf_files)
 
     # Refuse early when not even one minimal call fits the quota; the worker repeats the
     # check with the real input estimate once it has read the PDF.
@@ -158,9 +177,11 @@ def start_quiz_generation(*, user, pdf_file, question_count, difficulty, model=N
                     question_count=question_count,
                     difficulty=difficulty,
                     requested_model=requested_model,
-                    pdf_name=(getattr(pdf_file, "name", "") or "")[:255],
-                    pdf_size=len(data),
-                    pdf=data,
+                    files_total=len(uploads),
+                )
+                AIQuizGenerationSource.objects.bulk_create(
+                    AIQuizGenerationSource(job=job, order=order, name=name, size=len(data), data=data)
+                    for order, (name, data) in enumerate(uploads)
                 )
         except IntegrityError as error:
             active = Job.objects.filter(user=user, status__in=Job.ACTIVE_STATUSES).values_list("id", flat=True).first()
@@ -176,10 +197,10 @@ def _enqueue(job_id):
         generate_quiz_task.enqueue(str(job_id))
     except Exception:
         logger.exception("Could not queue quiz generation job %s", job_id)
+        _drop_uploads([job_id])
         Job.objects.filter(pk=job_id, status=Status.QUEUED).update(
             status=Status.FAILED,
             stage=Stage.FAILED,
-            pdf=None,
             error_code="queue_unavailable",
             error_message="Quiz generation is temporarily unavailable.",
             finished_at=timezone.now(),
@@ -205,13 +226,14 @@ def run_quiz_generation_job(job_id) -> None:
 
     def report(stage, progress, **fields):
         if stage != Stage.READING_PDF:
-            fields["pdf"] = None  # The text has been read: the upload is no longer needed.
+            _drop_uploads([job.pk])  # The text has been read: the uploads are no longer needed.
         Job.objects.filter(pk=job.pk).update(stage=stage, progress=progress, updated_at=timezone.now(), **fields)
 
+    sources = [(source.name, bytes(source.data or b"")) for source in job.sources.order_by("order")]
     try:
-        quiz = generate_quiz_from_pdf(
+        quiz = generate_quiz_from_pdfs(
             user=job.user,
-            pdf_bytes=bytes(job.pdf or b""),
+            sources=sources,
             question_count=job.question_count,
             difficulty=job.difficulty,
             requested_model=_model_for(job),
@@ -237,17 +259,17 @@ def run_quiz_generation_job(job_id) -> None:
             stage=Stage.DONE,
             progress=PROGRESS[Stage.DONE],
             result=quiz,
-            pdf=None,
             finished_at=timezone.now(),
             updated_at=timezone.now(),
         )
+    finally:
+        _drop_uploads([job.pk])
 
 
 def _fail(job, code, message, details=None):
     Job.objects.filter(pk=job.pk).update(
         status=Status.FAILED,
         stage=Stage.FAILED,
-        pdf=None,
         error_code=code,
         error_message=message,
         error_details=details,
@@ -260,23 +282,45 @@ def _no_report(*_args, **_kwargs):
     pass
 
 
-def generate_quiz_from_pdf(
-    *, user, pdf_bytes, question_count=10, difficulty="medium", requested_model=None, report=_no_report
-) -> dict:
-    """Generate a quiz from a PDF without saving it.
+def _read_sources(sources, report) -> list[str]:
+    """Chunk each PDF on its own, in upload order, under one shared text budget."""
+    chunks = []
+    chars_left = MAX_TEXT_CHARS
+    reading, span = PROGRESS[Stage.READING_PDF], PROGRESS[Stage.CHECKING_QUOTA] - PROGRESS[Stage.READING_PDF]
+    for position, (name, data) in enumerate(sources):
+        report(Stage.READING_PDF, reading + span * position // len(sources), files_done=position)
+        if chars_left <= 0:
+            break
+        try:
+            text = read_pdf(io.BytesIO(data), max_chars=chars_left)
+        except QuizGenerationInputError as error:
+            if len(sources) > 1:  # Say which upload needs fixing.
+                raise QuizGenerationInputError(error.code, f"{name}: {error.message}") from error
+            raise
+        chars_left -= len(text)
+        # Chunks never span two files, so a provider call sees one document at a time.
+        chunks.extend(chunk_by_tokens(split_blocks(text)))
+    return chunks
 
-    Every provider call is recorded as its own usage event under a server-side
-    request id, including calls whose output is unusable. The quiz is returned
-    when at least one call produced questions.
+
+def generate_quiz_from_pdfs(
+    *, user, sources, question_count=10, difficulty="medium", requested_model=None, report=_no_report
+) -> dict:
+    """Generate one quiz from one or more PDFs without saving it.
+
+    Chunks are sampled evenly across all uploads, so each document is covered
+    roughly in proportion to its length. Every provider call is recorded as its
+    own usage event under a server-side request id, including calls whose
+    output is unusable. The quiz is returned when at least one call produced
+    questions.
     """
     _ensure_can_generate(user)  # Again in the worker: access may have changed while queued.
 
-    text = read_pdf(io.BytesIO(pdf_bytes))
-    report(Stage.CHECKING_QUOTA, PROGRESS[Stage.CHECKING_QUOTA])
-    chunks = chunk_by_tokens(split_blocks(text))
+    chunks = _read_sources(sources, report)
+    report(Stage.CHECKING_QUOTA, PROGRESS[Stage.CHECKING_QUOTA], files_done=len(sources))
     plan = plan_chunks(chunks, question_count, MAX_PROVIDER_CALLS)
     if not plan:
-        raise QuizGenerationInputError("no_text", "The PDF contains no readable text.")
+        raise QuizGenerationInputError("no_text", "The PDFs contain no readable text.")
 
     # The system prompt and the response schema are sent with every call.
     fixed_tokens = count_tokens(PROMPT_QUIZ_GENERATOR) + count_tokens(json.dumps(RESPONSE_FORMAT))

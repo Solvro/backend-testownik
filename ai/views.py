@@ -1,3 +1,4 @@
+from django.db.models import Prefetch
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, PolymorphicProxySerializer, extend_schema, extend_schema_view
 from rest_framework import generics, status, viewsets
@@ -17,6 +18,7 @@ from .models import (
     AIChatConversation,
     AIModel,
     AIQuizGenerationJob,
+    AIQuizGenerationSource,
     AIUsageEvent,
     AIUsageSettings,
     AIUserLimitOverride,
@@ -384,7 +386,11 @@ class GenerateQuizView(generics.GenericAPIView):
 
     @extend_schema(responses={status.HTTP_200_OK: QuizGenerationJobSummarySerializer(many=True)})
     def get(self, request):
-        jobs = AIQuizGenerationJob.objects.filter(user=request.user).defer("pdf", "result")[: self.recent_jobs]
+        jobs = (
+            AIQuizGenerationJob.objects.filter(user=request.user)
+            .defer("result")
+            .prefetch_related(Prefetch("sources", AIQuizGenerationSource.objects.defer("data")))[: self.recent_jobs]
+        )
         return Response(QuizGenerationJobSummarySerializer(jobs, many=True).data)
 
     @extend_schema(
@@ -426,7 +432,7 @@ class GenerateQuizView(generics.GenericAPIView):
         try:
             job = start_quiz_generation(
                 user=request.user,
-                pdf_file=data["pdf_file"],
+                pdf_files=data["pdf_files"],
                 question_count=data["question_count"],
                 difficulty=data["difficulty"],
                 model=data.get("model") or None,
@@ -458,4 +464,6 @@ class QuizGenerationJobView(generics.RetrieveAPIView):
     lookup_url_kwarg = "job_id"
 
     def get_queryset(self):
-        return AIQuizGenerationJob.objects.filter(user=self.request.user).defer("pdf")
+        return AIQuizGenerationJob.objects.filter(user=self.request.user).prefetch_related(
+            Prefetch("sources", AIQuizGenerationSource.objects.defer("data"))
+        )
