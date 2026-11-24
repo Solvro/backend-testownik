@@ -1,34 +1,29 @@
+import json
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from uuid import uuid4
 
 from django.conf import settings
 
-from ai.models import AIProvider, AIUsageScope, AIUsageSettings
-from ai.services import (
-    AIUsageAccessDenied,
-    _output_token_budget,
-    check_quota,
-    ensure_ai_access,
-    get_pricing,
-    record_usage,
-)
+from ai.models import AIProvider, AIUsageScope
+from ai.services import AIUsageAccessDenied, check_quota, ensure_ai_access, record_usage
 from users.models import AccountType
 
 from .chunking import chunk_by_tokens, count_tokens, plan_chunks, split_blocks
 from .errors import QuizGenerationInputError, QuizGenerationProviderError, QuizGenerationQuotaExceeded
 from .pdf_reading import read_pdf
 from .prompts import PROMPT_QUIZ_GENERATOR
-from .quiz_generation import build_quiz, generate_quiz, get_openai_client, require_api_key
+from .quiz_generation import build_prompt, build_quiz, generate_quiz, get_openai_client, require_api_key
+from .quiz_schema import RESPONSE_FORMAT
 
 logger = logging.getLogger(__name__)
 
 # All calls run in one wave, so a request lasts about as long as its slowest call.
 MAX_PROVIDER_CALLS = 8
-USER_PROMPT_OVERHEAD_TOKENS = 50
-# Output ceiling per call, reasoning tokens included. A call gets less when the quota cannot cover it,
-# and the request is refused when a call would get less than the minimum a usable quiz needs.
-MAX_OUTPUT_TOKENS_PER_CALL = 16_000
+# Output ceiling per call, reasoning tokens included, sized to finish within the provider timeout.
+# A call gets less when the quota cannot cover it, and check_quota refuses the request when a call
+# would get less than the minimum a usable quiz needs.
+MAX_OUTPUT_TOKENS_PER_CALL = 8_000
 MIN_OUTPUT_TOKENS_PER_CALL = 2_000
 
 
@@ -50,21 +45,24 @@ def generate_quiz_from_pdf(*, user, pdf_file, question_count=10, difficulty="med
     if not plan:
         raise QuizGenerationInputError("no_text", "The PDF contains no readable text.")
 
-    system_tokens = count_tokens(PROMPT_QUIZ_GENERATOR)
-    estimated_input_tokens = sum(
-        count_tokens(chunk) + system_tokens + USER_PROMPT_OVERHEAD_TOKENS for chunk, _questions in plan
-    )
+    # The system prompt and the response schema are sent with every call.
+    fixed_tokens = count_tokens(PROMPT_QUIZ_GENERATOR) + count_tokens(json.dumps(RESPONSE_FORMAT))
+    input_tokens = [
+        fixed_tokens + count_tokens(build_prompt(chunk, chunk_questions, difficulty)) for chunk, chunk_questions in plan
+    ]
     decision = check_quota(
         user,
-        estimated_input_tokens=estimated_input_tokens,
+        estimated_input_tokens=sum(input_tokens),
         scope=AIUsageScope.QUIZ_GENERATION,
         requested_model=settings.OPENAI_QUIZ_MODEL,
         available_providers={AIProvider.OPENAI},
+        min_output_tokens=MIN_OUTPUT_TOKENS_PER_CALL * len(plan),
+        max_output_tokens=MAX_OUTPUT_TOKENS_PER_CALL * len(plan),
     )
     if not decision["allowed"]:
         raise QuizGenerationQuotaExceeded(decision)
     model = decision["resolved_model"]
-    max_output_tokens = _output_tokens_per_call(decision, model, len(plan), estimated_input_tokens)
+    max_output_tokens = min(MAX_OUTPUT_TOKENS_PER_CALL, decision["suggested_max_output_tokens"] // len(plan))
 
     generation_id = uuid4()
     results = []
@@ -79,12 +77,17 @@ def generate_quiz_from_pdf(*, user, pdf_file, question_count=10, difficulty="med
                 question_count=chunk_questions,
                 difficulty=difficulty,
                 max_output_tokens=max_output_tokens,
+                estimated_input_tokens=input_tokens[index],
             )
             for index, (chunk, chunk_questions) in enumerate(plan)
         ]
-        # generate_quiz never raises, and a failed record must not skip the remaining calls.
+        # Neither an unexpected worker error nor a failed record may skip the remaining calls.
         for future in as_completed(futures):
-            result = future.result()
+            try:
+                result = future.result()
+            except Exception:
+                logger.exception("Quiz generation %s call raised", generation_id)
+                continue
             results.append(result)
             try:
                 _record_chunk_usage(
@@ -116,26 +119,6 @@ def generate_quiz_from_pdf(*, user, pdf_file, question_count=10, difficulty="med
     if not quiz["questions"]:
         raise QuizGenerationProviderError("no_questions", "No valid questions could be generated from this PDF.")
     return quiz
-
-
-def _output_tokens_per_call(decision, model, calls, estimated_input_tokens) -> int:
-    """Split what the remaining quota can pay for across the planned calls."""
-    remaining = [window["remaining"] for window in decision["usage"].values() if window["remaining"] is not None]
-    if not decision["limits_enabled"] or not remaining:
-        return MAX_OUTPUT_TOKENS_PER_CALL
-    budget = _output_token_budget(
-        get_pricing(model),
-        remaining,
-        AIUsageSettings.load().grace_buffer_credits,
-        estimated_input_tokens=estimated_input_tokens,
-        maximum=MAX_OUTPUT_TOKENS_PER_CALL * calls,
-    )
-    per_call = min(MAX_OUTPUT_TOKENS_PER_CALL, budget // calls)
-    if per_call < MIN_OUTPUT_TOKENS_PER_CALL:
-        raise QuizGenerationQuotaExceeded(
-            {**decision, "allowed": False, "would_block": True, "exceeded_window": "input"}
-        )
-    return per_call
 
 
 def _record_chunk_usage(*, user, model, generation_id, result, question_count, difficulty):

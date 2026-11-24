@@ -529,3 +529,13 @@ class GeneratedQuizSerializer(serializers.Serializer):
 class QuizGenerationErrorSerializer(serializers.Serializer):
     code = serializers.CharField()
     detail = serializers.CharField(required=False)
+
+
+class GenerateQuizFieldErrorsSerializer(serializers.Serializer):
+    pdf_file = serializers.ListField(child=serializers.CharField(), required=False)
+    question_count = serializers.ListField(child=serializers.CharField(), required=False)
+    difficulty = serializers.ListField(child=serializers.CharField(), required=False)
+
+
+class ThrottledSerializer(serializers.Serializer):
+    detail = serializers.CharField()

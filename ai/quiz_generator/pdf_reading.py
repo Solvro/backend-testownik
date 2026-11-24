@@ -27,11 +27,45 @@ PDF_LIMITS = {
 }
 
 
+class _ExtractionLimit(Exception):
+    pass
+
+
+class _PageBudget:
+    """Stops extraction inside a page, where a few bytes can expand into millions of operators."""
+
+    def __init__(self, deadline: float, max_chars: int):
+        self.deadline = deadline
+        self.max_chars = max_chars
+        self.chars_left = max_chars
+        self.parts = []
+
+    def check(self, *_args):
+        # Checked on every operator: pypdf swallows a raise inside a form XObject and carries on.
+        if self.chars_left <= 0 or time.monotonic() > self.deadline:
+            raise _ExtractionLimit
+
+    def add_text(self, text, *_args):
+        self.check()
+        if text:
+            self.parts.append(text[: self.chars_left])
+            self.chars_left -= len(text)
+            self.check()
+
+
+def _page_text(page, budget: _PageBudget) -> str:
+    try:
+        text = page.extract_text(visitor_operand_before=budget.check, visitor_text=budget.add_text)
+        return (text or "")[: budget.max_chars]
+    except _ExtractionLimit:
+        return "".join(budget.parts)
+
+
 def read_pdf(file_obj) -> str:
     """Return the text of an uploaded PDF, or raise an error the user can act on.
 
-    Extraction stops at MAX_TEXT_CHARS or MAX_EXTRACTION_SECONDS, so a small,
-    highly compressed file cannot hold the request worker.
+    Extraction stops at MAX_TEXT_CHARS or MAX_EXTRACTION_SECONDS, checked on
+    every content operator, so a small hostile file cannot hold the request worker.
     """
     file_obj.seek(0)
     if b"%PDF-" not in file_obj.read(HEADER_SEARCH_BYTES):
@@ -51,7 +85,7 @@ def read_pdf(file_obj) -> str:
             for page in reader.pages:
                 if length >= MAX_TEXT_CHARS or time.monotonic() > deadline:
                     break
-                page_text = (page.extract_text() or "")[: MAX_TEXT_CHARS - length]
+                page_text = _page_text(page, _PageBudget(deadline, MAX_TEXT_CHARS - length))
                 if page_text:
                     text.append(page_text)
                     length += len(page_text)
