@@ -13,7 +13,7 @@ from .chunking import chunk_by_tokens, count_tokens, plan_chunks, split_blocks
 from .errors import QuizGenerationInputError, QuizGenerationProviderError, QuizGenerationQuotaExceeded
 from .pdf_reading import read_pdf
 from .prompts import PROMPT_QUIZ_GENERATOR
-from .quiz_generation import build_prompt, build_quiz, generate_quiz, get_openai_client, require_api_key
+from .quiz_generation import ChunkResult, build_prompt, build_quiz, generate_quiz, get_openai_client, require_api_key
 from .quiz_schema import RESPONSE_FORMAT
 
 logger = logging.getLogger(__name__)
@@ -67,7 +67,7 @@ def generate_quiz_from_pdf(*, user, pdf_file, question_count=10, difficulty="med
     generation_id = uuid4()
     results = []
     with get_openai_client() as client, ThreadPoolExecutor(max_workers=len(plan)) as pool:
-        futures = [
+        futures = {
             pool.submit(
                 generate_quiz,
                 client=client,
@@ -78,16 +78,16 @@ def generate_quiz_from_pdf(*, user, pdf_file, question_count=10, difficulty="med
                 difficulty=difficulty,
                 max_output_tokens=max_output_tokens,
                 estimated_input_tokens=input_tokens[index],
-            )
+            ): index
             for index, (chunk, chunk_questions) in enumerate(plan)
-        ]
+        }
         # Neither an unexpected worker error nor a failed record may skip the remaining calls.
         for future in as_completed(futures):
             try:
                 result = future.result()
-            except Exception:
-                logger.exception("Quiz generation %s call raised", generation_id)
-                continue
+            except Exception as error:
+                logger.exception("Quiz generation %s chunk %s raised", generation_id, futures[future])
+                result = ChunkResult(index=futures[future], error=type(error).__name__)
             results.append(result)
             try:
                 _record_chunk_usage(

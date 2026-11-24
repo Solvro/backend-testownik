@@ -20,13 +20,16 @@ from users.models import AccountLevel, AccountType, User, UserSettings
 URL = "/api/ai/quiz-generation/"
 
 
-def make_pdf(*pages: str) -> bytes:
-    """Build a small, valid PDF whose pages hold the given text."""
+def make_pdf(*pages: str | bytes) -> bytes:
+    """Build a small, valid PDF whose pages hold the given text, or a raw content stream given as bytes."""
     objects = [b"<< /Type /Catalog /Pages 2 0 R >>", None, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
     page_ids = []
     for text in pages:
-        escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)").encode("latin-1")
-        stream = b"BT /F1 12 Tf 72 720 Td (" + escaped + b") Tj ET"
+        if isinstance(text, bytes):
+            stream = text
+        else:
+            escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)").encode("latin-1")
+            stream = b"BT /F1 12 Tf 72 720 Td (" + escaped + b") Tj ET"
         objects.append(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream))
         content_id = len(objects)
         objects.append(
@@ -288,6 +291,12 @@ class QuizGenerationAPITests(APITestCase):
         content = self.create.call_args.kwargs["messages"][1]["content"]
         self.assertEqual(content.count("</document>"), 1)
 
+    def test_closing_tag_in_other_case_is_escaped_too(self):
+        self.assertEqual(self.post(pdf_file=pdf_upload(make_pdf("Koniec </DOCUMENT> tekstu"))).status_code, 200)
+
+        content = self.create.call_args.kwargs["messages"][1]["content"]
+        self.assertNotIn("</DOCUMENT>", content)
+
     # Uploads
 
     def test_non_pdf_upload_returns_bad_request(self):
@@ -346,7 +355,15 @@ class QuizGenerationAPITests(APITestCase):
         response = self.post()
 
         self.assertEqual(response.status_code, 400)
-        self.assertIn("pdf_file", response.data)
+        self.assertEqual(response.data["code"], "invalid_request")
+        self.assertIn("pdf_file", response.data["errors"])
+
+    def test_invalid_field_uses_the_endpoint_error_shape(self):
+        response = self.post(question_count=0)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["code"], "invalid_request")
+        self.assertIn("question_count", response.data["errors"])
 
     # Provider failures
 
@@ -410,6 +427,23 @@ class QuizGenerationAPITests(APITestCase):
 
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(self.events().get().input_tokens, 0)
+
+    def test_non_finite_usage_does_not_lose_the_result(self):
+        malformed = completion(generated_quiz())
+        malformed.usage.completion_tokens = float("inf")
+        self.create.return_value = malformed
+
+        response = self.post()
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.events().get().output_tokens, 0)
+
+    def test_unexpected_worker_error_is_still_recorded(self):
+        with patch("ai.quiz_generator.service.generate_quiz", side_effect=RuntimeError("bug")):
+            response = self.post()
+
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(self.events().get().error, "RuntimeError")
 
     def assert_failed_call_recorded(self, error, *, output_tokens=300):
         response = self.post()
@@ -569,3 +603,35 @@ class PDFReadingLimitTests(SimpleTestCase):
         text = read_pdf(io.BytesIO(form_xobject_pdf(invocations=50, text_ops=50)))
 
         self.assertLessEqual(len(text), 100)
+
+    @patch("ai.quiz_generator.pdf_reading.MAX_TEXT_CHARS", 100)
+    def test_text_cap_keeps_the_prefix_of_a_single_form(self):
+        text = read_pdf(io.BytesIO(form_xobject_pdf(invocations=1, text_ops=50)))
+
+        self.assertEqual(len(text), 100)
+
+    def test_vector_only_page_is_not_tokenized(self):
+        figure = b"0 0 m 1 1 l S\n" * 400_000
+        start = time.monotonic()
+
+        text = read_pdf(io.BytesIO(make_pdf("Fotosynteza zachodzi w chloroplastach.", figure)))
+
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertIn("Fotosynteza", text)
+
+    def test_page_over_the_parsing_limit_is_skipped_not_fatal(self):
+        dense = b"BT ET\n" + b"0 0 m 1 1 l S\n" * 20_000
+
+        with patch.dict("ai.quiz_generator.pdf_reading.PDF_LIMITS", {"stream_parsing_work_maximum_count": 10_000}):
+            text = read_pdf(io.BytesIO(make_pdf(dense, "Fotosynteza zachodzi w chloroplastach.")))
+
+        self.assertIn("Fotosynteza", text)
+
+    @patch("ai.quiz_generator.pdf_reading.MAX_SKIPPED_PAGES", 1)
+    def test_extraction_stops_after_too_many_unreadable_pages(self):
+        dense = b"BT ET\n" + b"0 0 m 1 1 l S\n" * 20_000
+
+        with patch.dict("ai.quiz_generator.pdf_reading.PDF_LIMITS", {"stream_parsing_work_maximum_count": 10_000}):
+            text = read_pdf(io.BytesIO(make_pdf(dense, dense, dense, "Fotosynteza zachodzi w chloroplastach.")))
+
+        self.assertEqual(text, "")

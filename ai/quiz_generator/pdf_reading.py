@@ -13,6 +13,8 @@ MAX_PDF_PAGES = 500
 # Far more text than the provider calls of one request can use; sampling only needs the whole outline.
 MAX_TEXT_CHARS = 1_000_000
 MAX_EXTRACTION_SECONDS = 20
+# A few dense figures are normal; many unreadable pages mean a hostile or broken file.
+MAX_SKIPPED_PAGES = 5
 HEADER_SEARCH_BYTES = 1024
 # Tighter than pypdf's 75 MB defaults: one stream of a lecture PDF never needs this much.
 DECODE_LIMIT_BYTES = 10_000_000
@@ -24,10 +26,14 @@ PDF_LIMITS = {
     "run_length_maximum_output_length": DECODE_LIMIT_BYTES,
     "brotli_maximum_output_length": DECODE_LIMIT_BYTES,
     "stream_decoding_work_maximum_length": 4 * DECODE_LIMIT_BYTES,
+    # Content streams are tokenized in full before the first visitor runs; this bounds that step to about a second.
+    "stream_parsing_work_maximum_count": 1_000_000,
 }
+TEXT_OPERATOR = b"BT"
 
 
-class _ExtractionLimit(Exception):
+class _ExtractionLimit(BaseException):
+    # A BaseException, so pypdf's `except Exception` around form XObjects cannot swallow it.
     pass
 
 
@@ -39,9 +45,9 @@ class _PageBudget:
         self.max_chars = max_chars
         self.chars_left = max_chars
         self.parts = []
+        self.skipped = False
 
     def check(self, *_args):
-        # Checked on every operator: pypdf swallows a raise inside a form XObject and carries on.
         if self.chars_left <= 0 or time.monotonic() > self.deadline:
             raise _ExtractionLimit
 
@@ -53,11 +59,29 @@ class _PageBudget:
             self.check()
 
 
+def _may_have_text(page) -> bool:
+    """Cheap pre-check so pages with only vector graphics are not tokenized.
+
+    pypdf skips such streams on its own, but not once visitors are passed.
+    """
+    resources = page.get("/Resources")
+    if resources is not None and "/XObject" in resources.get_object():
+        return True
+    contents = page.get_contents()
+    return contents is not None and TEXT_OPERATOR in contents.get_data()
+
+
 def _page_text(page, budget: _PageBudget) -> str:
     try:
+        if not _may_have_text(page):
+            return ""
         text = page.extract_text(visitor_operand_before=budget.check, visitor_text=budget.add_text)
         return (text or "")[: budget.max_chars]
     except _ExtractionLimit:
+        return "".join(budget.parts)
+    except Exception as error:  # One unreadable or oversized page must not reject the whole document.
+        logger.info("Skipped an unreadable PDF page: %s: %s", type(error).__name__, error)
+        budget.skipped = True
         return "".join(budget.parts)
 
 
@@ -82,10 +106,13 @@ def read_pdf(file_obj) -> str:
                 raise QuizGenerationInputError("encrypted_pdf", "The PDF is password protected.")
             if len(reader.pages) > MAX_PDF_PAGES:
                 raise QuizGenerationInputError("pdf_too_long", f"The PDF has more than {MAX_PDF_PAGES} pages.")
+            skipped = 0
             for page in reader.pages:
-                if length >= MAX_TEXT_CHARS or time.monotonic() > deadline:
+                if length >= MAX_TEXT_CHARS or time.monotonic() > deadline or skipped > MAX_SKIPPED_PAGES:
                     break
-                page_text = _page_text(page, _PageBudget(deadline, MAX_TEXT_CHARS - length))
+                budget = _PageBudget(deadline, MAX_TEXT_CHARS - length)
+                page_text = _page_text(page, budget)
+                skipped += budget.skipped
                 if page_text:
                     text.append(page_text)
                     length += len(page_text)

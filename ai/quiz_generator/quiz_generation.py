@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass, field
 from uuid import uuid4
 
@@ -20,6 +21,7 @@ OPENAI_TIMEOUT_SECONDS = 120
 OPENAI_MAX_RETRIES = 0
 MIN_ANSWERS = 2
 MAX_ANSWERS = 5
+CLOSING_FENCE = re.compile(r"</(document)", re.IGNORECASE)
 TITLE_MAX_LENGTH = QuizModel._meta.get_field("title").max_length
 
 
@@ -46,7 +48,7 @@ def get_openai_client() -> OpenAI:
 def _token_count(value) -> int:
     try:
         return max(0, int(value or 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -67,7 +69,7 @@ def _usage(completion) -> dict:
 
 def build_prompt(chunk: str, question_count: int, difficulty: str) -> str:
     # A literal closing tag in the PDF must not end the document fence early.
-    document = chunk.replace("</document>", "<\\/document>")
+    document = CLOSING_FENCE.sub(r"<\\/\1", chunk)
     return f"""Generate quiz strictly from the document below.
 question_count: {question_count}
 difficulty: {difficulty}

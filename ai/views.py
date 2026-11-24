@@ -42,7 +42,6 @@ from .serializers import (
     AIUserLimitOverrideSerializer,
     AvailableAIModelsSerializer,
     GeneratedQuizSerializer,
-    GenerateQuizFieldErrorsSerializer,
     GenerateQuizFromPDFSerializer,
     InternalQuotaCheckSerializer,
     InternalUsageReportSerializer,
@@ -377,11 +376,7 @@ class GenerateQuizView(generics.GenericAPIView):
         request={"multipart/form-data": GenerateQuizFromPDFSerializer},
         responses={
             status.HTTP_200_OK: GeneratedQuizSerializer,
-            status.HTTP_400_BAD_REQUEST: PolymorphicProxySerializer(
-                component_name="QuizGenerationBadRequest",
-                serializers=[QuizGenerationErrorSerializer, GenerateQuizFieldErrorsSerializer],
-                resource_type_field_name=None,
-            ),
+            status.HTTP_400_BAD_REQUEST: QuizGenerationErrorSerializer,
             status.HTTP_403_FORBIDDEN: QuizGenerationErrorSerializer,
             status.HTTP_409_CONFLICT: QuotaDecisionSerializer,
             status.HTTP_429_TOO_MANY_REQUESTS: PolymorphicProxySerializer(
@@ -395,7 +390,12 @@ class GenerateQuizView(generics.GenericAPIView):
     )
     def post(self, request):
         serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
+        if not serializer.is_valid():
+            # One 400 body for this endpoint: field errors travel under "errors".
+            return Response(
+                {"code": "invalid_request", "detail": "The request is invalid.", "errors": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         data = serializer.validated_data
 
         try:
