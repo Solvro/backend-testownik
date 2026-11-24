@@ -10,6 +10,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import SimpleTestCase, override_settings
 from openai import APIConnectionError, APITimeoutError
 from pypdf import PdfReader, PdfWriter
+from pypdf.errors import PdfReadError
 from rest_framework.test import APITestCase
 
 from ai.models import AIAccountLimit, AIModel, AIUsageEvent, AIUsageScope, AIUsageSettings
@@ -688,6 +689,52 @@ class PDFReadingLimitTests(SimpleTestCase):
 
         self.assertEqual(run.call_args.kwargs["env"], {})
         self.assertIn("-I", run.call_args.args[0])
+
+    def test_memory_exhaustion_wrapped_by_pypdf_is_reported_as_too_complex(self):
+        def wrapped_memory_error(*_args, **_kwargs):
+            try:
+                raise MemoryError
+            except MemoryError as error:
+                raise PdfReadError("could not allocate") from error
+
+        limits = {"seconds": 5, "chars": 1000, "pages": 10, "pypdf": {}}
+        with patch("pypdf._page.PageObject.extract_text", side_effect=wrapped_memory_error):
+            result = extraction_result(make_pdf("Fotosynteza zachodzi w chloroplastach."), limits)
+
+        self.assertEqual(result["code"], "pdf_too_complex")
+
+    def test_reader_launch_failure_is_a_service_error(self):
+        with (
+            patch("ai.quiz_generator.pdf_reading.subprocess.run", side_effect=BlockingIOError("EAGAIN")),
+            self.assertLogs("ai.quiz_generator.pdf_reading", "WARNING"),
+            self.assertRaises(QuizGenerationUnavailable),
+        ):
+            read_pdf(io.BytesIO(make_pdf("Fotosynteza")))
+
+    def test_malformed_reader_output_is_a_service_error(self):
+        for stdout in (b"0", b'{"status": "ok"}', b'{"status": "error", "code": "x"}', b"not json"):
+            completed = subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr=b"")
+            with (
+                self.subTest(stdout=stdout),
+                patch("ai.quiz_generator.pdf_reading.subprocess.run", return_value=completed),
+                self.assertLogs("ai.quiz_generator.pdf_reading", "WARNING"),
+                self.assertRaises(QuizGenerationUnavailable),
+            ):
+                read_pdf(io.BytesIO(make_pdf("Fotosynteza")))
+
+    def test_reader_keeps_parser_warnings_out_of_its_output(self):
+        noisy = make_pdf("Fotosynteza").replace(b"/Type /Page /Parent", b"/Type /Page /Type /Page /Parent", 1)
+        completed = []
+        real_run = subprocess.run
+
+        def run(*args, **kwargs):
+            completed.append(real_run(*args, **kwargs))
+            return completed[-1]
+
+        with patch("ai.quiz_generator.pdf_reading.subprocess.run", side_effect=run):
+            self.assertIn("Fotosynteza", read_pdf(io.BytesIO(noisy)))
+
+        self.assertEqual(completed[0].stderr, b"")
 
 
 def font_table_pdf(*, font_refs: int) -> bytes:

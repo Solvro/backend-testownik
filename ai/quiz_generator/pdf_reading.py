@@ -21,6 +21,7 @@ import signal
 import subprocess
 import sys
 import time
+import warnings
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -60,6 +61,7 @@ PDF_LIMITS = {
 }
 TEXT_OPERATOR = b"BT"
 TOO_COMPLEX = ("pdf_too_complex", "The PDF is too complex to read.")
+STDERR_TAIL_BYTES = 2000
 
 
 class _ExtractionLimit(BaseException):
@@ -101,6 +103,17 @@ def _may_have_text(page) -> bool:
     return contents is not None and TEXT_OPERATOR in contents.get_data()
 
 
+def _caused_by_memory(error: BaseException) -> bool:
+    """pypdf sometimes wraps a MemoryError in its own exception types."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, MemoryError):
+            return True
+        seen.add(id(error))
+        error = error.__cause__ or error.__context__
+    return False
+
+
 def _page_text(page, budget: _PageBudget) -> str:
     try:
         if not _may_have_text(page):
@@ -109,9 +122,9 @@ def _page_text(page, budget: _PageBudget) -> str:
         return (text or "")[: budget.max_chars]
     except _ExtractionLimit:
         return "".join(budget.parts)
-    except MemoryError:
-        raise
     except Exception as error:  # One unreadable or oversized page must not reject the whole document.
+        if _caused_by_memory(error):
+            raise
         logger.info("Skipped an unreadable PDF page: %s: %s", type(error).__name__, error)
         return "".join(budget.parts)
 
@@ -144,16 +157,21 @@ CHILD_COMMAND = (
 
 def _limit_child(limits: dict) -> None:
     """Bound the child even if the web worker that started it is killed first."""
-    hard_seconds = math.ceil(limits["seconds"] + limits["grace"])
+    hard_seconds = max(1, math.ceil(limits["seconds"] + limits["grace"]))
     if hasattr(signal, "alarm"):
-        signal.alarm(hard_seconds)  # The default SIGALRM action terminates the process.
+        # An ignored SIGALRM is inherited across exec; the default action terminates the process.
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.alarm(hard_seconds)
     if resource is None:
         return
     # Some platforms (macOS) refuse an address-space limit; the time limits still apply there.
-    with contextlib.suppress(ValueError, OSError):
-        resource.setrlimit(resource.RLIMIT_AS, (limits["memory"], limits["memory"]))
-    with contextlib.suppress(ValueError, OSError):
-        resource.setrlimit(resource.RLIMIT_CPU, (hard_seconds, hard_seconds + 1))
+    for limit, value in (
+        (resource.RLIMIT_AS, (limits["memory"], limits["memory"])),
+        (resource.RLIMIT_CPU, (hard_seconds, hard_seconds + 1)),
+        (resource.RLIMIT_CORE, (0, 0)),  # A killed child must not leave a core dump of up to 1 GB.
+    ):
+        with contextlib.suppress(ValueError, OSError):
+            resource.setrlimit(limit, value)
 
 
 def extraction_result(data: bytes, limits: dict) -> dict:
@@ -162,20 +180,35 @@ def extraction_result(data: bytes, limits: dict) -> dict:
         return {"status": "ok", "text": _extract(data, limits)}
     except QuizGenerationInputError as error:
         return {"status": "error", "code": error.code, "message": error.message}
-    except MemoryError:
-        return {"status": "error", "code": TOO_COMPLEX[0], "message": TOO_COMPLEX[1]}
     except Exception as error:  # pypdf reports malformed and hostile files through many exception types.
+        if _caused_by_memory(error):
+            return {"status": "error", "code": TOO_COMPLEX[0], "message": TOO_COMPLEX[1]}
         return {"status": "unreadable", "detail": f"{type(error).__name__}: {error}"[:500]}
 
 
 def child_main() -> None:
     """Entry point of the extraction process: limits as a JSON line, then the PDF bytes, on stdin."""
+    # pypdf logs a warning per malformed entry, and the parent buffers stderr without a memory limit.
+    # Tracebacks of a crashed child still reach stderr for the parent's log.
+    logging.disable(logging.CRITICAL)
+    warnings.simplefilter("ignore")
     header = sys.stdin.buffer.readline()
     limits = json.loads(header)
     _limit_child(limits)
     result = extraction_result(sys.stdin.buffer.read(), limits)
     sys.stdout.write(json.dumps(result))
     sys.stdout.flush()
+
+
+def _valid_result(result) -> bool:
+    fields = {"ok": ("text",), "unreadable": ("detail",), "error": ("code", "message")}
+    return isinstance(result, dict) and all(
+        isinstance(result.get(name), str) for name in fields.get(result.get("status"), ("missing",))
+    )
+
+
+def _reader_unavailable() -> QuizGenerationUnavailable:
+    return QuizGenerationUnavailable("pdf_reader_unavailable", "PDF reading is temporarily unavailable.")
 
 
 def read_pdf(file_obj) -> str:
@@ -206,17 +239,20 @@ def read_pdf(file_obj) -> str:
     except subprocess.TimeoutExpired as error:  # run() has already killed the child.
         logger.info("PDF extraction exceeded its time limit and was killed")
         raise QuizGenerationInputError(*TOO_COMPLEX) from error
+    except OSError as error:  # The process could not start, e.g. EAGAIN or ENOMEM under load.
+        logger.warning("Could not start the PDF extraction process: %s", error)
+        raise _reader_unavailable() from error
 
     try:
         result = json.loads(completed.stdout) if completed.returncode == 0 else None
     except ValueError:
         result = None
-    if result is None:
-        stderr = completed.stderr.decode(errors="replace")[-500:]
+    if not _valid_result(result):
+        stderr = completed.stderr[-STDERR_TAIL_BYTES:].decode(errors="replace")
         logger.warning("PDF extraction process exited with code %s: %s", completed.returncode, stderr)
-        if completed.returncode < 0:  # Killed by a signal: its own time or CPU limit.
+        if completed.returncode < 0:  # Killed by a signal: its own time or CPU limit, or the OOM killer.
             raise QuizGenerationInputError(*TOO_COMPLEX)
-        raise QuizGenerationUnavailable("pdf_reader_unavailable", "PDF reading is temporarily unavailable.")
+        raise _reader_unavailable()
 
     if result["status"] == "ok":
         return result["text"]
