@@ -1,5 +1,5 @@
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
+from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema, extend_schema_view
 from rest_framework import generics, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -375,10 +375,16 @@ class GenerateQuizView(generics.GenericAPIView):
         request={"multipart/form-data": GenerateQuizFromPDFSerializer},
         responses={
             status.HTTP_200_OK: GeneratedQuizSerializer,
-            status.HTTP_400_BAD_REQUEST: QuizGenerationErrorSerializer,
+            status.HTTP_400_BAD_REQUEST: OpenApiResponse(
+                QuizGenerationErrorSerializer,
+                description="An unusable PDF ({code, detail}), or field errors keyed by field name.",
+            ),
             status.HTTP_403_FORBIDDEN: QuizGenerationErrorSerializer,
             status.HTTP_409_CONFLICT: QuotaDecisionSerializer,
-            status.HTTP_429_TOO_MANY_REQUESTS: QuotaDecisionSerializer,
+            status.HTTP_429_TOO_MANY_REQUESTS: OpenApiResponse(
+                QuotaDecisionSerializer,
+                description="Quota exhausted (quota decision), or throttled ({detail}).",
+            ),
             status.HTTP_502_BAD_GATEWAY: QuizGenerationErrorSerializer,
             status.HTTP_503_SERVICE_UNAVAILABLE: QuizGenerationErrorSerializer,
         },

@@ -348,13 +348,7 @@ def _quota_decision(
     }
 
 
-def check_quota(
-    user,
-    estimated_input_tokens=None,
-    scope=None,
-    requested_model=None,
-    available_providers=None,
-):
+def ensure_ai_access(user):
     if not user.is_active:
         raise AIUsageAccessDenied("account_disabled")
     try:
@@ -363,6 +357,16 @@ def check_quota(
         ai_disabled = False
     if ai_disabled:
         raise AIUsageAccessDenied("ai_disabled")
+
+
+def check_quota(
+    user,
+    estimated_input_tokens=None,
+    scope=None,
+    requested_model=None,
+    available_providers=None,
+):
+    ensure_ai_access(user)
 
     now = timezone.now()
     settings = AIUsageSettings.load()

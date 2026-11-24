@@ -5,13 +5,12 @@ from unittest.mock import MagicMock, patch
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import SimpleTestCase, override_settings
-from openai import APIConnectionError, LengthFinishReasonError
+from openai import APIConnectionError
 from pypdf import PdfReader, PdfWriter
 from rest_framework.test import APITestCase
 
 from ai.models import AIAccountLimit, AIModel, AIUsageEvent, AIUsageScope, AIUsageSettings
-from ai.quiz_generator.chunking import plan_chunks
-from ai.quiz_generator.errors import QuizGenerationUnavailable
+from ai.quiz_generator.chunking import chunk_by_tokens, count_tokens, plan_chunks
 from ai.quiz_generator.quiz_schema import Answer, Question, Quiz
 from users.models import AccountLevel, AccountType, User, UserSettings
 
@@ -53,36 +52,50 @@ def pdf_upload(content: bytes | None = None, name="notes.pdf"):
     return SimpleUploadedFile(name, content or make_pdf("Fotosynteza zachodzi w chloroplastach."), "application/pdf")
 
 
-def generated_quiz(*, questions=None) -> Quiz:
-    return Quiz(
-        title="Fotosynteza",
-        description="Quiz o fotosyntezie",
-        questions=questions
-        or [
-            Question(
-                text="Gdzie zachodzi fotosynteza?",
-                explanation="W chloroplastach.",
-                multiple=False,
-                answers=[
-                    Answer(text="W chloroplastach", is_correct=True),
-                    Answer(text="W mitochondriach", is_correct=False),
-                ],
-            )
-        ],
+def answer(text, is_correct=False):
+    return Answer(text=text, is_correct=is_correct)
+
+
+def question(text="Gdzie zachodzi fotosynteza?", *, multiple=False, answers=None, explanation="W chloroplastach."):
+    return Question(
+        text=text,
+        explanation=explanation,
+        multiple=multiple,
+        answers=answers or [answer("W chloroplastach", True), answer("W mitochondriach")],
     )
 
 
-def completion(parsed, *, prompt_tokens=1000, cached_tokens=200, completion_tokens=300, refusal=None):
+def generated_quiz(*, questions=None, title="Fotosynteza") -> Quiz:
+    return Quiz(title=title, description="Quiz o fotosyntezie", questions=questions or [question()])
+
+
+def completion(
+    quiz=None,
+    *,
+    content=None,
+    prompt_tokens=1000,
+    cached_tokens=200,
+    completion_tokens=300,
+    refusal=None,
+    finish_reason="stop",
+    choices=True,
+):
+    message = SimpleNamespace(
+        content=content if content is not None else (quiz.model_dump_json() if quiz else None),
+        refusal=refusal,
+    )
     return SimpleNamespace(
-        choices=[
-            SimpleNamespace(finish_reason="stop", message=SimpleNamespace(parsed=parsed, refusal=refusal)),
-        ],
+        choices=[SimpleNamespace(finish_reason=finish_reason, message=message)] if choices else [],
         usage=SimpleNamespace(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             prompt_tokens_details=SimpleNamespace(cached_tokens=cached_tokens),
         ),
     )
+
+
+def two_chapter_pdf():
+    return make_pdf(*(f"Rozdzial {index}. " + "Tresc rozdzialu o fotosyntezie. " * 8 for index in range(2)))
 
 
 @override_settings(OPENAI_API_KEY="test-key", OPENAI_QUIZ_MODEL="gpt-5.6-luna")
@@ -96,7 +109,9 @@ class QuizGenerationAPITests(APITestCase):
         )
         self.client.force_authenticate(self.user)
         self.openai = MagicMock()
-        self.openai.chat.completions.parse.return_value = completion(generated_quiz())
+        self.openai.__enter__.return_value = self.openai
+        self.create = self.openai.chat.completions.create
+        self.create.return_value = completion(generated_quiz())
         patcher = patch("ai.quiz_generator.service.get_openai_client", return_value=self.openai)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -105,11 +120,18 @@ class QuizGenerationAPITests(APITestCase):
         payload = {"pdf_file": pdf_upload(), "question_count": 1, "difficulty": "easy", **data}
         return self.client.post(URL, payload, format="multipart")
 
-    def enable_limits(self, *, session=50000, weekly=250000):
-        AIUsageSettings.objects.filter(pk=1).update(limits_enabled=True, staff_bypass_limits=False)
+    def enable_limits(self, *, session=50000, weekly=250000, grace=0):
+        AIUsageSettings.objects.filter(pk=1).update(
+            limits_enabled=True, staff_bypass_limits=False, grace_buffer_credits=grace
+        )
         AIAccountLimit.objects.filter(account_type=AccountType.EMAIL, account_level=AccountLevel.BASIC).update(
             credits_session=session, credits_weekly=weekly
         )
+
+    def events(self):
+        return AIUsageEvent.objects.filter(user=self.user)
+
+    # Access
 
     def test_requires_authentication(self):
         self.client.force_authenticate(None)
@@ -117,57 +139,72 @@ class QuizGenerationAPITests(APITestCase):
         response = self.post()
 
         self.assertEqual(response.status_code, 401)
-        self.openai.chat.completions.parse.assert_not_called()
+        self.create.assert_not_called()
 
-    def test_generates_quiz_in_current_format_and_records_usage(self):
-        response = self.post()
+    def test_guest_account_is_rejected_before_the_pdf_is_read(self):
+        self.client.force_authenticate(User.objects.create_guest_user())
 
-        self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data["title"], "Fotosynteza")
-        self.assertTrue(response.data["is_ai_generated"])
-        [question] = response.data["questions"]
-        self.assertEqual(question["type"], "single_choice")
-        self.assertEqual(question["order"], 1)
-        self.assertTrue(question["is_ai_generated"])
-        self.assertEqual([answer["order"] for answer in question["answers"]], [1, 2])
-        self.assertNotIn("multiple", question)
+        with patch("ai.quiz_generator.service.read_pdf") as read_pdf:
+            response = self.post()
 
-        call = self.openai.chat.completions.parse.call_args.kwargs
-        self.assertEqual(call["model"], "gpt-5.6-luna")
-        self.assertIn("Fotosynteza zachodzi w chloroplastach.", call["messages"][1]["content"])
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data["code"], "guest_account")
+        read_pdf.assert_not_called()
+        self.create.assert_not_called()
 
-        event = AIUsageEvent.objects.get(user=self.user)
-        self.assertEqual(event.scope, AIUsageScope.QUIZ_GENERATION)
-        self.assertEqual(event.model_id, "gpt-5.6-luna")
-        self.assertEqual(event.input_tokens, 800)
-        self.assertEqual(event.cache_read_tokens, 200)
-        self.assertEqual(event.output_tokens, 300)
-        self.assertTrue(event.request_id.startswith("quiz-generation:"))
-
-    def test_repeated_generations_are_each_charged(self):
-        self.assertEqual(self.post().status_code, 200)
-        self.assertEqual(self.post().status_code, 200)
-
-        self.assertEqual(AIUsageEvent.objects.filter(user=self.user).count(), 2)
-
-    def test_user_who_disabled_ai_is_rejected_before_provider_call(self):
+    def test_user_who_disabled_ai_is_rejected_before_the_pdf_is_read(self):
         UserSettings.objects.create(user=self.user, ai_disabled=True)
 
-        response = self.post()
+        with patch("ai.quiz_generator.service.read_pdf") as read_pdf:
+            response = self.post()
 
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.data["code"], "ai_disabled")
-        self.openai.chat.completions.parse.assert_not_called()
+        read_pdf.assert_not_called()
+        self.create.assert_not_called()
+
+    def test_missing_api_key_returns_service_unavailable(self):
+        with override_settings(OPENAI_API_KEY=""):
+            response = self.post()
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.data["code"], "not_configured")
+        self.create.assert_not_called()
+
+    # Quota and model
 
     def test_exhausted_quota_is_rejected_before_provider_call(self):
         self.enable_limits(session=0, weekly=0)
-        AIUsageSettings.objects.filter(pk=1).update(grace_buffer_credits=0)
 
         response = self.post()
 
         self.assertEqual(response.status_code, 429)
         self.assertFalse(response.data["allowed"])
-        self.openai.chat.completions.parse.assert_not_called()
+        self.create.assert_not_called()
+
+    def test_quota_too_small_for_the_output_is_rejected_before_provider_call(self):
+        # Enough for the input estimate, not for a usable quiz from the provider.
+        self.enable_limits(session=1000)
+
+        response = self.post()
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.data["exceeded_window"], "input")
+        self.create.assert_not_called()
+
+    def test_output_is_capped_per_call(self):
+        self.assertEqual(self.post().status_code, 200)
+        self.assertEqual(self.create.call_args.kwargs["max_completion_tokens"], 16_000)
+
+    def test_output_cap_follows_the_remaining_quota(self):
+        self.enable_limits(session=10_000)
+
+        response = self.post()
+
+        self.assertEqual(response.status_code, 200, response.data)
+        cap = self.create.call_args.kwargs["max_completion_tokens"]
+        self.assertGreaterEqual(cap, 2_000)
+        self.assertLess(cap, 10_000 / 1.2)
 
     def test_unavailable_model_is_rejected_before_provider_call(self):
         AIModel.objects.filter(provider="openai").update(active=False)
@@ -176,31 +213,71 @@ class QuizGenerationAPITests(APITestCase):
 
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.data["exceeded_window"], "model_unavailable")
-        self.openai.chat.completions.parse.assert_not_called()
+        self.create.assert_not_called()
 
     def test_model_outside_the_users_account_level_is_not_used(self):
         with override_settings(OPENAI_QUIZ_MODEL="gpt-5.6-sol"):
             response = self.post()
 
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertNotEqual(self.openai.chat.completions.parse.call_args.kwargs["model"], "gpt-5.6-sol")
+        self.assertNotEqual(self.create.call_args.kwargs["model"], "gpt-5.6-sol")
 
-    def test_missing_api_key_returns_service_unavailable(self):
-        with patch(
-            "ai.quiz_generator.service.get_openai_client",
-            side_effect=QuizGenerationUnavailable("not_configured", "Quiz generation is not configured."),
-        ):
-            response = self.post()
+    # Success and usage
 
-        self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.data["code"], "not_configured")
+    def test_generates_quiz_in_current_format_and_records_usage(self):
+        response = self.post()
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["title"], "Fotosynteza")
+        self.assertTrue(response.data["is_ai_generated"])
+        [generated] = response.data["questions"]
+        self.assertEqual(generated["type"], "single_choice")
+        self.assertEqual(generated["order"], 1)
+        self.assertTrue(generated["is_ai_generated"])
+        self.assertEqual([item["order"] for item in generated["answers"]], [1, 2])
+        self.assertNotIn("multiple", generated)
+
+        call = self.create.call_args.kwargs
+        self.assertEqual(call["model"], "gpt-5.6-luna")
+        self.assertTrue(call["response_format"]["json_schema"]["strict"])
+        self.assertIn("<document>\nFotosynteza zachodzi w chloroplastach.\n</document>", call["messages"][1]["content"])
+
+        event = self.events().get()
+        self.assertEqual(event.scope, AIUsageScope.QUIZ_GENERATION)
+        self.assertEqual(event.model_id, "gpt-5.6-luna")
+        self.assertEqual(event.input_tokens, 800)
+        self.assertEqual(event.cache_read_tokens, 200)
+        self.assertEqual(event.output_tokens, 300)
+        self.assertEqual(event.error, "")
+        self.assertTrue(event.request_id.startswith("quiz-generation:"))
+
+    def test_repeated_generations_are_each_charged(self):
+        self.assertEqual(self.post().status_code, 200)
+        self.assertEqual(self.post().status_code, 200)
+
+        self.assertEqual(self.events().count(), 2)
+
+    def test_special_token_literals_in_the_pdf_are_ordinary_text(self):
+        response = self.post(pdf_file=pdf_upload(make_pdf("Token <|endoftext|> konczy sekwencje.")))
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIn("<|endoftext|>", self.create.call_args.kwargs["messages"][1]["content"])
+
+    # Uploads
 
     def test_non_pdf_upload_returns_bad_request(self):
         response = self.post(pdf_file=pdf_upload(b"not a pdf at all"))
 
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.data["code"], "invalid_pdf")
-        self.openai.chat.completions.parse.assert_not_called()
+        self.create.assert_not_called()
+
+    def test_pdf_with_leading_bytes_is_accepted(self):
+        response = self.post(
+            pdf_file=pdf_upload(b"\xef\xbb\xbf\n" + make_pdf("Fotosynteza zachodzi w chloroplastach."))
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
 
     def test_malformed_pdf_returns_bad_request(self):
         response = self.post(pdf_file=pdf_upload(b"%PDF-1.4\n1 0 obj << /Type /Catalog"))
@@ -225,6 +302,20 @@ class QuizGenerationAPITests(APITestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.data["code"], "no_text")
 
+    @patch("ai.quiz_generator.pdf_reading.MAX_PDF_PAGES", 1)
+    def test_pdf_with_too_many_pages_returns_bad_request(self):
+        response = self.post(pdf_file=pdf_upload(make_pdf("Strona 1", "Strona 2")))
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["code"], "pdf_too_long")
+
+    @patch("ai.quiz_generator.pdf_reading.MAX_TEXT_CHARS", 10)
+    def test_extracted_text_is_capped(self):
+        self.assertEqual(self.post(pdf_file=pdf_upload(make_pdf("Pierwsza strona", "Druga strona"))).status_code, 200)
+
+        content = self.create.call_args.kwargs["messages"][1]["content"]
+        self.assertIn("<document>\nPierwsza s\n</document>", content)
+
     @patch("ai.serializers.MAX_PDF_SIZE_BYTES", 10)
     def test_oversized_pdf_is_rejected(self):
         response = self.post()
@@ -232,76 +323,105 @@ class QuizGenerationAPITests(APITestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("pdf_file", response.data)
 
-    @patch("ai.quiz_generator.chunking.MAX_TOKENS", 20)
-    def test_failed_chunk_still_records_usage_of_completed_calls(self):
-        self.openai.chat.completions.parse.side_effect = [
-            completion(generated_quiz()),
-            APIConnectionError(request=MagicMock()),
-        ]
-        pdf = make_pdf(*(f"Rozdzial {index}. " + "Tresc rozdzialu o fotosyntezie. " * 8 for index in range(2)))
+    # Provider failures
 
-        with patch("ai.quiz_generator.service.MAX_PARALLEL_CALLS", 1):
-            response = self.post(pdf_file=pdf_upload(pdf), question_count=2)
+    @patch("ai.quiz_generator.chunking.MAX_TOKENS", 20)
+    def test_one_failed_call_returns_the_other_questions_and_records_both(self):
+        self.create.side_effect = [completion(generated_quiz()), APIConnectionError(request=MagicMock())]
+
+        response = self.post(pdf_file=pdf_upload(two_chapter_pdf()), question_count=2)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(len(response.data["questions"]), 1)
+        self.assertEqual(self.create.call_count, 2)
+        self.assertEqual(sorted(self.events().values_list("error", flat=True)), ["", "APIConnectionError"])
+
+    @patch("ai.quiz_generator.chunking.MAX_TOKENS", 20)
+    def test_all_failed_calls_return_bad_gateway_and_are_recorded(self):
+        self.create.side_effect = APIConnectionError(request=MagicMock())
+
+        response = self.post(pdf_file=pdf_upload(two_chapter_pdf()), question_count=2)
 
         self.assertEqual(response.status_code, 502)
         self.assertEqual(response.data["code"], "generation_failed")
-        self.assertEqual(self.openai.chat.completions.parse.call_count, 2)
-        self.assertEqual(AIUsageEvent.objects.filter(user=self.user).count(), 1)
+        self.assertEqual(self.events().filter(error="APIConnectionError", credits=0).count(), 2)
+
+    def test_failed_usage_record_does_not_skip_other_calls(self):
+        with patch("ai.quiz_generator.service.record_usage", side_effect=[ValueError("boom")]) as record:
+            response = self.post()
+
+        self.assertEqual(response.status_code, 200)
+        record.assert_called_once()
+
+    def assert_failed_call_recorded(self, error, *, output_tokens=300):
+        response = self.post()
+
+        self.assertEqual(response.status_code, 502)
+        event = self.events().get()
+        self.assertEqual(event.error, error)
+        self.assertEqual(event.output_tokens, output_tokens)
 
     def test_refusal_records_usage_and_fails(self):
-        self.openai.chat.completions.parse.return_value = completion(None, refusal="I can't help with that.")
-
-        response = self.post()
-
-        self.assertEqual(response.status_code, 502)
-        event = AIUsageEvent.objects.get(user=self.user)
-        self.assertEqual(event.error, "refusal")
-        self.assertEqual(event.output_tokens, 300)
+        self.create.return_value = completion(refusal="I can't help with that.")
+        self.assert_failed_call_recorded("refusal")
 
     def test_truncated_output_records_usage_and_fails(self):
-        self.openai.chat.completions.parse.side_effect = LengthFinishReasonError(
-            completion=completion(None, completion_tokens=4096)
+        self.create.return_value = completion(
+            content='{"title": "Fotos', completion_tokens=16_000, finish_reason="length"
         )
+        self.assert_failed_call_recorded("length", output_tokens=16_000)
 
-        response = self.post()
+    def test_invalid_output_records_usage_and_fails(self):
+        self.create.return_value = completion(content='{"title": "x"}')
+        self.assert_failed_call_recorded("invalid_output")
 
-        self.assertEqual(response.status_code, 502)
-        event = AIUsageEvent.objects.get(user=self.user)
-        self.assertEqual(event.finish_reason, "length")
-        self.assertEqual(event.output_tokens, 4096)
+    def test_empty_choices_records_usage_and_fails(self):
+        self.create.return_value = completion(choices=False)
+        self.assert_failed_call_recorded("empty_response")
+
+    # Output normalization
 
     def test_invalid_generated_questions_are_dropped(self):
-        valid = generated_quiz().questions[0]
-        no_correct = Question(
-            text="Pytanie bez poprawnej odpowiedzi",
-            explanation="",
-            multiple=False,
-            answers=[Answer(text="A", is_correct=False), Answer(text="B", is_correct=False)],
-        )
-        one_answer = Question(
-            text="Za mało odpowiedzi", explanation="", multiple=True, answers=[Answer(text="A", is_correct=True)]
-        )
-        multiple = Question(
-            text="Które zachodzą w roślinach?",
-            explanation="",
+        no_correct = question("Bez poprawnej", answers=[answer("A"), answer("B")])
+        one_answer = question("Za mało odpowiedzi", multiple=True, answers=[answer("A", True)])
+        multiple = question(
+            "Które zachodzą w roślinach?",
             multiple=True,
-            answers=[Answer(text="Fotosynteza", is_correct=True), Answer(text="Oddychanie", is_correct=True)],
+            answers=[answer("Fotosynteza", True), answer("Oddychanie", True)],
         )
-        self.openai.chat.completions.parse.return_value = completion(
-            generated_quiz(questions=[no_correct, valid, one_answer, multiple])
-        )
+        self.create.return_value = completion(generated_quiz(questions=[no_correct, question(), one_answer, multiple]))
 
         response = self.post(question_count=4)
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual([question["order"] for question in response.data["questions"]], [1, 2])
-        self.assertEqual(
-            [question["type"] for question in response.data["questions"]], ["single_choice", "multiple_choice"]
-        )
+        self.assertEqual([item["order"] for item in response.data["questions"]], [1, 2])
+        self.assertEqual([item["type"] for item in response.data["questions"]], ["single_choice", "multiple_choice"])
+
+    def test_blank_answers_are_dropped_without_gaps_in_order(self):
+        blank_first = question(answers=[answer("  "), answer("W chloroplastach", True), answer("W jądrze")])
+        self.create.return_value = completion(generated_quiz(questions=[blank_first]))
+
+        response = self.post()
+
+        self.assertEqual([item["order"] for item in response.data["questions"][0]["answers"]], [1, 2])
+
+    def test_extra_questions_are_trimmed_to_the_requested_count(self):
+        self.create.return_value = completion(generated_quiz(questions=[question(), question("Drugie pytanie")]))
+
+        response = self.post(question_count=1)
+
+        self.assertEqual(len(response.data["questions"]), 1)
+
+    def test_long_title_is_trimmed_to_the_quiz_title_limit(self):
+        self.create.return_value = completion(generated_quiz(title="T" * 300))
+
+        response = self.post()
+
+        self.assertEqual(len(response.data["title"]), 255)
 
     def test_no_valid_questions_returns_bad_gateway(self):
         invalid = Question(text="", explanation="", multiple=False, answers=[])
-        self.openai.chat.completions.parse.return_value = completion(generated_quiz(questions=[invalid]))
+        self.create.return_value = completion(generated_quiz(questions=[invalid]))
 
         response = self.post()
 
@@ -309,7 +429,7 @@ class QuizGenerationAPITests(APITestCase):
         self.assertEqual(response.data["code"], "no_questions")
 
 
-class QuizGenerationPlanTests(SimpleTestCase):
+class QuizGenerationChunkingTests(SimpleTestCase):
     def test_spreads_questions_over_all_chunks(self):
         plan = plan_chunks(["a", "b", "c"], 7, max_calls=8)
 
@@ -328,3 +448,21 @@ class QuizGenerationPlanTests(SimpleTestCase):
 
         self.assertEqual(len(plan), 8)
         self.assertEqual(sum(count for _, count in plan), 50)
+
+    @patch("ai.quiz_generator.chunking.MAX_TOKENS", 40)
+    @patch("ai.quiz_generator.chunking.SLICE_TOKENS", 30)
+    @patch("ai.quiz_generator.chunking.TOKEN_OVERLAP", 10)
+    def test_long_block_has_no_slice_that_only_repeats_the_overlap(self):
+        block = " ".join(f"slowo{index}" for index in range(200))
+        tokens = count_tokens(block)
+
+        chunks = chunk_by_tokens([block])
+
+        self.assertTrue(all(count_tokens(chunk) > 10 for chunk in chunks[1:]))
+        self.assertLessEqual(len(chunks), (tokens - 10) // 20 + 1)
+
+    def test_blocks_count_their_separators(self):
+        with patch("ai.quiz_generator.chunking.MAX_TOKENS", 10):
+            chunks = chunk_by_tokens(["a"] * 30)
+
+        self.assertTrue(all(count_tokens(chunk) <= 10 for chunk in chunks))
