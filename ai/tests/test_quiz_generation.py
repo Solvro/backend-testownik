@@ -1,4 +1,5 @@
 import io
+import subprocess
 import time
 from decimal import Decimal
 from types import SimpleNamespace
@@ -13,8 +14,8 @@ from rest_framework.test import APITestCase
 
 from ai.models import AIAccountLimit, AIModel, AIUsageEvent, AIUsageScope, AIUsageSettings
 from ai.quiz_generator.chunking import chunk_by_tokens, count_tokens, plan_chunks
-from ai.quiz_generator.errors import QuizGenerationInputError
-from ai.quiz_generator.pdf_reading import read_pdf
+from ai.quiz_generator.errors import QuizGenerationInputError, QuizGenerationUnavailable
+from ai.quiz_generator.pdf_reading import extraction_result, read_pdf
 from ai.quiz_generator.quiz_schema import Answer, Question, Quiz
 from users.models import AccountLevel, AccountType, User, UserSettings
 
@@ -662,6 +663,31 @@ class PDFReadingLimitTests(SimpleTestCase):
         )
 
         self.assertEqual(read_pdf(io.BytesIO(page)), "")
+
+    def test_memory_exhaustion_inside_a_page_is_reported_as_too_complex(self):
+        limits = {"seconds": 5, "chars": 1000, "pages": 10, "pypdf": {}}
+
+        with patch("pypdf._page.PageObject.extract_text", side_effect=MemoryError):
+            result = extraction_result(make_pdf("Fotosynteza zachodzi w chloroplastach."), limits)
+
+        self.assertEqual(result["code"], "pdf_too_complex")
+
+    def test_reader_process_failure_is_a_service_error_not_a_bad_pdf(self):
+        failed = subprocess.CompletedProcess(args=[], returncode=1, stdout=b"", stderr=b"ImportError: boom")
+
+        with (
+            patch("ai.quiz_generator.pdf_reading.subprocess.run", return_value=failed),
+            self.assertLogs("ai.quiz_generator.pdf_reading", "WARNING"),
+            self.assertRaises(QuizGenerationUnavailable),
+        ):
+            read_pdf(io.BytesIO(make_pdf("Fotosynteza")))
+
+    def test_reader_process_inherits_no_environment(self):
+        with patch("ai.quiz_generator.pdf_reading.subprocess.run", wraps=subprocess.run) as run:
+            read_pdf(io.BytesIO(make_pdf("Fotosynteza")))
+
+        self.assertEqual(run.call_args.kwargs["env"], {})
+        self.assertIn("-I", run.call_args.args[0])
 
 
 def font_table_pdf(*, font_refs: int) -> bytes:

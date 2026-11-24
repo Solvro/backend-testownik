@@ -1,6 +1,8 @@
 """Text extraction from uploaded PDFs.
 
-pypdf runs in a child process with a memory limit and a hard wall-clock kill.
+pypdf runs in a separate Python process (``python -I``, empty environment) that
+limits its own memory, CPU time and wall-clock time, and that the web worker
+also kills at the deadline.
 Inside the child, a per-operator budget stops extraction gracefully at the
 deadline or the text cap, so a normal long PDF still returns partial text.
 The process boundary covers what that budget cannot: work pypdf does before the
@@ -12,19 +14,23 @@ This module must stay importable without Django, because the child imports it.
 
 import contextlib
 import io
+import json
 import logging
-import multiprocessing
+import math
+import signal
+import subprocess
+import sys
 import time
 from collections.abc import Mapping
-from functools import cache
+from pathlib import Path
 
 from pypdf import PdfReader, apply_configuration
 
-from .errors import QuizGenerationInputError
+from .errors import QuizGenerationInputError, QuizGenerationUnavailable
 
 try:
     import resource
-except ImportError:  # Not available on Windows; the wall-clock kill still applies.
+except ImportError:  # Not available on Windows; the parent's wall-clock kill still applies.
     resource = None
 
 logger = logging.getLogger(__name__)
@@ -35,7 +41,7 @@ MAX_PDF_PAGES = 500
 # Far more text than the provider calls of one request can use; sampling only needs the whole outline.
 MAX_TEXT_CHARS = 1_000_000
 MAX_EXTRACTION_SECONDS = 20
-# Time the child gets past its own deadline to send what it has before it is killed.
+# Time the child gets past its own deadline to report what it has before it is killed.
 EXTRACTION_KILL_GRACE_SECONDS = 5
 EXTRACTION_MEMORY_BYTES = 1024 * 1024 * 1024
 HEADER_SEARCH_BYTES = 1024
@@ -103,6 +109,8 @@ def _page_text(page, budget: _PageBudget) -> str:
         return (text or "")[: budget.max_chars]
     except _ExtractionLimit:
         return "".join(budget.parts)
+    except MemoryError:
+        raise
     except Exception as error:  # One unreadable or oversized page must not reject the whole document.
         logger.info("Skipped an unreadable PDF page: %s: %s", type(error).__name__, error)
         return "".join(budget.parts)
@@ -128,36 +136,46 @@ def _extract(data: bytes, limits: dict) -> str:
     return "\n\n".join(text)
 
 
-def _limit_memory(max_bytes: int) -> None:
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+CHILD_COMMAND = (
+    "import sys; sys.path.insert(0, sys.argv[1]); from ai.quiz_generator.pdf_reading import child_main; child_main()"
+)
+
+
+def _limit_child(limits: dict) -> None:
+    """Bound the child even if the web worker that started it is killed first."""
+    hard_seconds = math.ceil(limits["seconds"] + limits["grace"])
+    if hasattr(signal, "alarm"):
+        signal.alarm(hard_seconds)  # The default SIGALRM action terminates the process.
     if resource is None:
         return
-    # Some platforms (macOS) refuse an address-space limit; the wall-clock kill still applies there.
+    # Some platforms (macOS) refuse an address-space limit; the time limits still apply there.
     with contextlib.suppress(ValueError, OSError):
-        resource.setrlimit(resource.RLIMIT_AS, (max_bytes, max_bytes))
+        resource.setrlimit(resource.RLIMIT_AS, (limits["memory"], limits["memory"]))
+    with contextlib.suppress(ValueError, OSError):
+        resource.setrlimit(resource.RLIMIT_CPU, (hard_seconds, hard_seconds + 1))
 
 
-def _extract_in_child(data: bytes, limits: dict, connection) -> None:
-    _limit_memory(limits["memory"])
+def extraction_result(data: bytes, limits: dict) -> dict:
+    """Run the extraction and describe its outcome as JSON-safe data."""
     try:
-        connection.send(("ok", _extract(data, limits)))
+        return {"status": "ok", "text": _extract(data, limits)}
     except QuizGenerationInputError as error:
-        connection.send(("error", error.code, error.message))
+        return {"status": "error", "code": error.code, "message": error.message}
     except MemoryError:
-        connection.send(("error", *TOO_COMPLEX))
+        return {"status": "error", "code": TOO_COMPLEX[0], "message": TOO_COMPLEX[1]}
     except Exception as error:  # pypdf reports malformed and hostile files through many exception types.
-        connection.send(("unreadable", f"{type(error).__name__}: {error}"[:500]))
-    finally:
-        connection.close()
+        return {"status": "unreadable", "detail": f"{type(error).__name__}: {error}"[:500]}
 
 
-@cache
-def _process_context():
-    if "forkserver" in multiprocessing.get_all_start_methods():
-        # Fork children from a small server that already imported pypdf, not from the web worker.
-        context = multiprocessing.get_context("forkserver")
-        context.set_forkserver_preload([__name__])
-        return context
-    return multiprocessing.get_context("spawn")
+def child_main() -> None:
+    """Entry point of the extraction process: limits as a JSON line, then the PDF bytes, on stdin."""
+    header = sys.stdin.buffer.readline()
+    limits = json.loads(header)
+    _limit_child(limits)
+    result = extraction_result(sys.stdin.buffer.read(), limits)
+    sys.stdout.write(json.dumps(result))
+    sys.stdout.flush()
 
 
 def read_pdf(file_obj) -> str:
@@ -170,35 +188,39 @@ def read_pdf(file_obj) -> str:
     # Read at call time so the limits can be configured (and patched in tests) in this process.
     limits = {
         "seconds": MAX_EXTRACTION_SECONDS,
+        "grace": EXTRACTION_KILL_GRACE_SECONDS,
         "chars": MAX_TEXT_CHARS,
         "pages": MAX_PDF_PAGES,
         "memory": EXTRACTION_MEMORY_BYTES,
         "pypdf": dict(PDF_LIMITS),
     }
-    context = _process_context()
-    receiver, sender = context.Pipe(duplex=False)
-    process = context.Process(target=_extract_in_child, args=(data, limits, sender), daemon=True)
-    process.start()
-    sender.close()
     try:
-        if not receiver.poll(MAX_EXTRACTION_SECONDS + EXTRACTION_KILL_GRACE_SECONDS):
-            logger.info("PDF extraction exceeded its time limit and was killed")
-            raise QuizGenerationInputError(*TOO_COMPLEX)
-        try:
-            outcome = receiver.recv()
-        except EOFError as error:  # The child died, typically at its memory limit.
-            logger.info("PDF extraction process exited with code %s", process.exitcode)
-            raise QuizGenerationInputError(*TOO_COMPLEX) from error
-    finally:
-        receiver.close()
-        if process.is_alive():
-            process.kill()
-        process.join()
+        completed = subprocess.run(
+            [sys.executable, "-I", "-c", CHILD_COMMAND, str(PROJECT_ROOT)],
+            input=json.dumps(limits).encode() + b"\n" + data,
+            capture_output=True,
+            timeout=MAX_EXTRACTION_SECONDS + EXTRACTION_KILL_GRACE_SECONDS,
+            env={},  # The child parses untrusted input: it inherits no secrets.
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:  # run() has already killed the child.
+        logger.info("PDF extraction exceeded its time limit and was killed")
+        raise QuizGenerationInputError(*TOO_COMPLEX) from error
 
-    status, *details = outcome
-    if status == "ok":
-        return details[0]
-    if status == "unreadable":
-        logger.info("Could not read uploaded PDF: %s", details[0])
+    try:
+        result = json.loads(completed.stdout) if completed.returncode == 0 else None
+    except ValueError:
+        result = None
+    if result is None:
+        stderr = completed.stderr.decode(errors="replace")[-500:]
+        logger.warning("PDF extraction process exited with code %s: %s", completed.returncode, stderr)
+        if completed.returncode < 0:  # Killed by a signal: its own time or CPU limit.
+            raise QuizGenerationInputError(*TOO_COMPLEX)
+        raise QuizGenerationUnavailable("pdf_reader_unavailable", "PDF reading is temporarily unavailable.")
+
+    if result["status"] == "ok":
+        return result["text"]
+    if result["status"] == "unreadable":
+        logger.info("Could not read uploaded PDF: %s", result["detail"])
         raise QuizGenerationInputError("invalid_pdf", "The PDF could not be read.")
-    raise QuizGenerationInputError(*details)
+    raise QuizGenerationInputError(result["code"], result["message"])
