@@ -4,6 +4,8 @@ from django.db import transaction
 from django.db.models import Max
 from rest_framework import serializers
 
+from quizzes.models import QuestionType
+
 from .models import (
     AIAccountLimit,
     AIChatConversation,
@@ -15,6 +17,9 @@ from .models import (
     AIUsageSettings,
     AIUserLimitOverride,
 )
+from .quiz_generator.pdf_reading import MAX_PDF_SIZE_BYTES, MAX_PDF_SIZE_MB
+
+MAX_GENERATED_QUESTIONS = 50
 
 
 class CompactDecimalField(serializers.DecimalField):
@@ -487,7 +492,40 @@ class AdminStatsSerializer(serializers.Serializer):
 
 
 class GenerateQuizFromPDFSerializer(serializers.Serializer):
-    pdf_file = serializers.FileField(required=True, allow_empty_file=False)
-    question_count = serializers.IntegerField(min_value=1, max_value=100, default=10)
+    pdf_file = serializers.FileField(allow_empty_file=False)
+    question_count = serializers.IntegerField(min_value=1, max_value=MAX_GENERATED_QUESTIONS, default=10)
     difficulty = serializers.ChoiceField(choices=("easy", "medium", "hard"), default="medium")
-    request_id = serializers.CharField(max_length=100)
+
+    def validate_pdf_file(self, value):
+        if value.size > MAX_PDF_SIZE_BYTES:
+            raise serializers.ValidationError(f"The PDF must be at most {MAX_PDF_SIZE_MB} MB.")
+        return value
+
+
+class GeneratedAnswerSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    order = serializers.IntegerField()
+    text = serializers.CharField()
+    is_correct = serializers.BooleanField()
+
+
+class GeneratedQuestionSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    order = serializers.IntegerField()
+    text = serializers.CharField()
+    explanation = serializers.CharField(allow_blank=True)
+    type = serializers.ChoiceField(choices=QuestionType.choices)
+    is_ai_generated = serializers.BooleanField()
+    answers = GeneratedAnswerSerializer(many=True)
+
+
+class GeneratedQuizSerializer(serializers.Serializer):
+    title = serializers.CharField()
+    description = serializers.CharField(allow_blank=True)
+    is_ai_generated = serializers.BooleanField()
+    questions = GeneratedQuestionSerializer(many=True)
+
+
+class QuizGenerationErrorSerializer(serializers.Serializer):
+    code = serializers.CharField()
+    detail = serializers.CharField(required=False)

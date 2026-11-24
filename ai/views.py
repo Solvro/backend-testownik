@@ -7,6 +7,7 @@ from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import UserRateThrottle
 
 from quizzes.permissions import IsInternalApiRequest
 from users.models import User
@@ -20,6 +21,8 @@ from .models import (
     AIUserLimitOverride,
 )
 from .permissions import CanManageAILimits, HasAIStatsPermission
+from .quiz_generator.errors import QuizGenerationError, QuizGenerationQuotaExceeded
+from .quiz_generator.service import generate_quiz_from_pdf
 from .selectors import get_admin_stats, get_admin_users
 from .serializers import (
     AdminPermissionsSerializer,
@@ -38,10 +41,12 @@ from .serializers import (
     AIUserLimitOverrideResponseSerializer,
     AIUserLimitOverrideSerializer,
     AvailableAIModelsSerializer,
+    GeneratedQuizSerializer,
     GenerateQuizFromPDFSerializer,
     InternalQuotaCheckSerializer,
     InternalUsageReportSerializer,
     MyUsageQuerySerializer,
+    QuizGenerationErrorSerializer,
     QuotaDecisionSerializer,
     UsageReportResultSerializer,
 )
@@ -49,7 +54,6 @@ from .services import (
     AIUsageAccessDenied,
     available_models_for_user,
     check_quota,
-    generate_json_quiz_from_pdf,
     get_usage_summary,
     record_usage,
     reset_all_limits,
@@ -356,28 +360,50 @@ class AdminStatsView(generics.GenericAPIView):
         return Response(self.get_serializer(get_admin_stats(**query.validated_data)).data)
 
 
+class QuizGenerationThrottle(UserRateThrottle):
+    scope = "ai_quiz_generation"
+    rate = "5/m"
+
+
 class GenerateQuizView(generics.GenericAPIView):
     permission_classes = (IsAuthenticated,)
     serializer_class = GenerateQuizFromPDFSerializer
     parser_classes = (MultiPartParser, FormParser)
+    throttle_classes = (QuizGenerationThrottle,)
 
     @extend_schema(
-        request=GenerateQuizFromPDFSerializer,
+        request={"multipart/form-data": GenerateQuizFromPDFSerializer},
+        responses={
+            status.HTTP_200_OK: GeneratedQuizSerializer,
+            status.HTTP_400_BAD_REQUEST: QuizGenerationErrorSerializer,
+            status.HTTP_403_FORBIDDEN: QuizGenerationErrorSerializer,
+            status.HTTP_409_CONFLICT: QuotaDecisionSerializer,
+            status.HTTP_429_TOO_MANY_REQUESTS: QuotaDecisionSerializer,
+            status.HTTP_502_BAD_GATEWAY: QuizGenerationErrorSerializer,
+            status.HTTP_503_SERVICE_UNAVAILABLE: QuizGenerationErrorSerializer,
+        },
     )
     def post(self, request):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-
         data = serializer.validated_data
 
         try:
-            quiz_json = generate_json_quiz_from_pdf(
-                user=self.request.user,
+            quiz = generate_quiz_from_pdf(
+                user=request.user,
                 pdf_file=data["pdf_file"],
                 question_count=data["question_count"],
                 difficulty=data["difficulty"],
-                request_id=data["request_id"],
             )
-            return Response(quiz_json, status=status.HTTP_200_OK)
-        except ValueError as e:
-            return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except AIUsageAccessDenied as error:
+            return Response({"code": error.code}, status=status.HTTP_403_FORBIDDEN)
+        except QuizGenerationQuotaExceeded as error:
+            response_status = (
+                status.HTTP_409_CONFLICT
+                if error.decision["exceeded_window"] == "model_unavailable"
+                else status.HTTP_429_TOO_MANY_REQUESTS
+            )
+            return Response(QuotaDecisionSerializer(error.decision).data, status=response_status)
+        except QuizGenerationError as error:
+            return Response({"code": error.code, "detail": error.message}, status=error.status_code)
+        return Response(GeneratedQuizSerializer(quiz).data, status=status.HTTP_200_OK)

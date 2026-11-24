@@ -38,6 +38,6 @@ urlpatterns = [
     path("ai/usage/admin/users/<uuid:user_id>/limit/", AdminUserOverrideView.as_view(), name="ai_admin_user_limit"),
     path("ai/usage/admin/users/<uuid:user_id>/events/", AdminUserEventsView.as_view(), name="ai_admin_user_events"),
     path("ai/usage/admin/settings/", AdminSettingsView.as_view(), name="ai_admin_settings"),
+    path("ai/quiz-generation/", GenerateQuizView.as_view(), name="ai_quiz_generation"),
     path("", include(router.urls)),
-    path("ai/usage/admin/generate-quiz/", GenerateQuizView.as_view(), name="ai_generate_quiz"),
 ]

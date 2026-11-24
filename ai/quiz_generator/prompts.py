@@ -8,7 +8,7 @@ OUTPUT RULES (VERY IMPORTANT):
 - Do NOT add any commentary.
 - Do NOT add any extra fields outside the schema.
 - Root object MUST contain ONLY:
-  title, description, version, questions
+  title, description, questions
 
 LANGUAGE RULE:
 - All text content MUST be in Polish.
@@ -17,15 +17,13 @@ LANGUAGE RULE:
 CONTENT RULES:
 - Questions must be strictly based on the PDF.
 - Do not invent facts not present in the PDF.
-- Generate exactly {question_count} questions.
-- Difficulty level: {difficulty}.
+- Generate exactly the number of questions requested in the user message.
+- Use the difficulty level requested in the user message.
 - Questions must test understanding, not random trivia.
 - Avoid duplicates.
 
 QUESTION RULES:
 - Each question must have:
-  - id (leave empty string)
-  - order (starting from 1)
   - text (Polish)
   - explanation (Polish, can be empty string if not available)
   - multiple (boolean)
@@ -34,8 +32,6 @@ QUESTION RULES:
 
 ANSWER RULES:
 - Each answer must have:
-  - id (leave empty string)
-  - order (starting from 1)
   - text (Polish)
   - is_correct (boolean)
 - At least one answer must be correct.
@@ -59,8 +55,6 @@ STRICT VALIDATION RULES:
 - No additional properties anywhere in JSON.
 - No arrays wrapping the root object.
 - No null fields unless explicitly required.
-- No duplicate ids.
-- Orders must be sequential and correct.
 - Must be valid JSON.
 
 FAILURE CONDITIONS (MUST AVOID):

@@ -1,16 +1,15 @@
 from pydantic import BaseModel
 
+# The provider fills this schema through structured outputs. Ids, order and the
+# question type are assigned on our side in quiz_generation.build_quiz.
+
 
 class Answer(BaseModel):
-    id: str
-    order: int
     text: str
     is_correct: bool
 
 
 class Question(BaseModel):
-    id: str
-    order: int
     text: str
     explanation: str
     multiple: bool
@@ -20,5 +19,4 @@ class Question(BaseModel):
 class Quiz(BaseModel):
     title: str
     description: str
-    version: int
     questions: list[Question]
