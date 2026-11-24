@@ -6,6 +6,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import anthropic
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
@@ -124,7 +125,9 @@ INLINE_TASKS = {
 }
 
 
-@override_settings(OPENAI_API_KEY="test-key", OPENAI_QUIZ_MODEL="gpt-5.6-luna", TASKS=INLINE_TASKS)
+@override_settings(
+    OPENAI_API_KEY="test-key", QUIZ_GENERATION_MODEL="gpt-5.6-luna", ANTHROPIC_API_KEY="", TASKS=INLINE_TASKS
+)
 class QuizGenerationAPITests(APITestCase):
     def setUp(self):
         cache.clear()
@@ -138,7 +141,7 @@ class QuizGenerationAPITests(APITestCase):
         self.openai.__enter__.return_value = self.openai
         self.create = self.openai.chat.completions.create
         self.create.return_value = completion(generated_quiz())
-        patcher = patch("ai.quiz_generator.service.get_openai_client", return_value=self.openai)
+        patcher = patch("ai.quiz_generator.providers.openai_client", return_value=self.openai)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -627,7 +630,7 @@ class QuizGenerationAPITests(APITestCase):
         self.assertEqual(self.events().get().output_tokens, 0)
 
     def test_unexpected_worker_error_is_still_recorded(self):
-        with patch("ai.quiz_generator.service.generate_quiz", side_effect=RuntimeError("bug")):
+        with patch("ai.quiz_generator.providers.generate_with_openai", side_effect=RuntimeError("bug")):
             self.failed("generation_failed")
 
         self.assertEqual(self.events().get().error, "RuntimeError")
@@ -701,7 +704,8 @@ class QuizGenerationAPITests(APITestCase):
 
 @override_settings(
     OPENAI_API_KEY="test-key",
-    OPENAI_QUIZ_MODEL="gpt-5.6-luna",
+    QUIZ_GENERATION_MODEL="gpt-5.6-luna",
+    ANTHROPIC_API_KEY="",
     TASKS={**INLINE_TASKS, "background": {"BACKEND": "django_tasks_db.DatabaseBackend", "QUEUES": ["images", "ai"]}},
 )
 class QuizGenerationWorkerTests(TransactionTestCase):
@@ -715,7 +719,7 @@ class QuizGenerationWorkerTests(TransactionTestCase):
         client = APIClient()
         client.force_authenticate(user)
 
-        with patch("ai.quiz_generator.service.get_openai_client", return_value=openai):
+        with patch("ai.quiz_generator.providers.openai_client", return_value=openai):
             response = client.post(URL, {"pdf_file": pdf_upload(), "question_count": 1}, format="multipart")
             self.assertEqual(response.status_code, 202, response.data)
             self.assertEqual(DBTaskResult.objects.get().status, "READY")
@@ -732,6 +736,158 @@ class QuizGenerationWorkerTests(TransactionTestCase):
         self.assertEqual(DBTaskResult.objects.get().status, "SUCCESSFUL")
         job = client.get(f"{URL}{response.data['id']}/").data
         self.assertEqual((job["status"], job["progress"]), ("succeeded", 100))
+
+
+def claude_message(
+    quiz=None,
+    *,
+    text=None,
+    stop_reason="end_turn",
+    input_tokens=900,
+    output_tokens=400,
+    cache_read=0,
+    cache_write=600,
+    thinking=True,
+):
+    blocks = [SimpleNamespace(type="thinking", thinking="")] if thinking else []
+    if stop_reason != "refusal":
+        blocks.append(SimpleNamespace(type="text", text=text if text is not None else quiz.model_dump_json()))
+    return SimpleNamespace(
+        content=blocks,
+        stop_reason=stop_reason,
+        usage=SimpleNamespace(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_input_tokens=cache_read,
+            cache_creation_input_tokens=cache_write,
+        ),
+    )
+
+
+@override_settings(
+    OPENAI_API_KEY="openai-key",
+    ANTHROPIC_API_KEY="anthropic-key",
+    QUIZ_GENERATION_MODEL="gpt-5.6-luna",
+    TASKS=INLINE_TASKS,
+)
+class QuizGenerationClaudeTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.user = User.objects.create_user(email="claude@example.com", account_level=AccountLevel.GOLD)
+        self.client.force_authenticate(self.user)
+        self.claude = MagicMock()
+        self.claude.__enter__.return_value = self.claude
+        self.create = self.claude.messages.create
+        self.create.return_value = claude_message(generated_quiz())
+        self.openai = MagicMock()
+        self.openai.__enter__.return_value = self.openai
+        self.openai.chat.completions.create.return_value = completion(generated_quiz())
+        for target, client in (("anthropic_client", self.claude), ("openai_client", self.openai)):
+            patcher = patch(f"ai.quiz_generator.providers.{target}", return_value=client)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def generate(self, **data) -> dict:
+        payload = {"pdf_file": pdf_upload(), "question_count": 1, "difficulty": "easy", **data}
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(URL, payload, format="multipart")
+        self.assertEqual(response.status_code, 202, response.data)
+        return self.client.get(f"{URL}{response.data['id']}/").data
+
+    def event(self):
+        return AIUsageEvent.objects.get(user=self.user)
+
+    def test_claude_model_generates_the_quiz_with_a_cached_prompt_and_strict_output(self):
+        job = self.generate(model="claude-opus-5")
+
+        self.assertEqual((job["status"], job["model"]), ("succeeded", "claude-opus-5"), job)
+        self.assertEqual(job["result"]["questions"][0]["type"], "single_choice")
+        self.openai.chat.completions.create.assert_not_called()
+        call = self.create.call_args.kwargs
+        self.assertEqual(call["model"], "claude-opus-5")
+        self.assertEqual(call["system"][0]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(call["output_config"]["format"]["type"], "json_schema")
+        self.assertFalse(call["output_config"]["format"]["schema"]["additionalProperties"])
+        self.assertEqual(call["max_tokens"], 8_000)
+        self.assertIn("<document>", call["messages"][0]["content"])
+
+    def test_claude_usage_is_recorded_with_cache_reads_and_writes(self):
+        self.create.return_value = claude_message(generated_quiz(), cache_read=300, cache_write=0)
+
+        self.generate(model="claude-opus-5")
+
+        event = self.event()
+        self.assertEqual((event.model_id, event.scope), ("claude-opus-5", AIUsageScope.QUIZ_GENERATION))
+        self.assertEqual(
+            (event.input_tokens, event.output_tokens, event.cache_read_tokens, event.cache_write_tokens),
+            (900, 400, 300, 0),
+        )
+        self.assertEqual(event.metadata["provider"], "anthropic")
+
+    def test_cache_writes_are_charged(self):
+        self.generate(model="claude-opus-5")
+
+        self.assertEqual(self.event().cache_write_tokens, 600)
+
+    def test_answer_without_a_thinking_block_is_read(self):
+        self.create.return_value = claude_message(generated_quiz(), thinking=False)
+
+        self.assertEqual(self.generate(model="claude-opus-5")["status"], "succeeded")
+
+    def test_saved_claude_preference_is_used(self):
+        UserSettings.objects.create(user=self.user, default_ai_model_id="claude-sonnet-5")
+
+        self.assertEqual(self.generate()["model"], "claude-sonnet-5")
+
+    def test_claude_refusal_is_recorded_and_fails_the_job(self):
+        self.create.return_value = claude_message(stop_reason="refusal")
+
+        job = self.generate(model="claude-opus-5")
+
+        self.assertEqual(job["error"]["code"], "generation_failed")
+        self.assertEqual((self.event().error, self.event().output_tokens), ("refusal", 400))
+
+    def test_truncated_claude_output_is_recorded_as_length(self):
+        self.create.return_value = claude_message(text='{"title": "Fot', stop_reason="max_tokens")
+
+        self.generate(model="claude-opus-5")
+
+        self.assertEqual(self.event().error, "length")
+
+    def test_invalid_claude_output_is_recorded(self):
+        self.create.return_value = claude_message(text='{"title": "x"}')
+
+        self.generate(model="claude-opus-5")
+
+        self.assertEqual(self.event().error, "invalid_output")
+
+    def test_claude_timeout_is_charged_its_estimated_input(self):
+        self.create.side_effect = anthropic.APITimeoutError(request=MagicMock())
+
+        self.generate(model="claude-opus-5")
+
+        event = self.event()
+        self.assertEqual(event.error, "APITimeoutError")
+        self.assertGreater(event.input_tokens, 0)
+
+    @override_settings(ANTHROPIC_API_KEY="")
+    def test_claude_model_is_refused_without_an_anthropic_key(self):
+        payload = {"pdf_file": pdf_upload(), "question_count": 1, "model": "claude-opus-5"}
+
+        response = self.client.post(URL, payload, format="multipart")
+
+        self.assertEqual((response.status_code, response.data["code"]), (400, "model_not_allowed"))
+
+    @override_settings(OPENAI_API_KEY="")
+    def test_default_model_needs_its_provider_configured(self):
+        User.objects.filter(pk=self.user.pk).update(account_level=AccountLevel.BASIC)
+        self.user.refresh_from_db()
+        self.client.force_authenticate(self.user)
+
+        response = self.client.post(URL, {"pdf_file": pdf_upload(), "question_count": 1}, format="multipart")
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data["exceeded_window"], "model_unavailable")
 
 
 class QuizGenerationChunkingTests(SimpleTestCase):

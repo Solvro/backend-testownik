@@ -17,7 +17,7 @@ from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
-from ai.models import AIProvider, AIQuizGenerationJob, AIUsageScope
+from ai.models import AIQuizGenerationJob, AIUsageScope
 from ai.serializers import QuotaDecisionSerializer
 from ai.services import AIUsageAccessDenied, available_models_for_user, check_quota, ensure_ai_access, record_usage
 from users.models import AccountLevel, AccountType, UserSettings
@@ -32,7 +32,8 @@ from .errors import (
 )
 from .pdf_reading import HEADER_SEARCH_BYTES, read_pdf
 from .prompts import PROMPT_QUIZ_GENERATOR
-from .quiz_generation import ChunkResult, build_prompt, build_quiz, generate_quiz, get_openai_client, require_api_key
+from .providers import adapter_for, configured_providers, require_configured_provider
+from .quiz_generation import ChunkResult, build_prompt, build_quiz
 from .quiz_schema import RESPONSE_FORMAT
 
 logger = logging.getLogger(__name__)
@@ -48,7 +49,7 @@ MAX_PROVIDER_CALLS = 8
 # would get less than the minimum a usable quiz needs.
 MAX_OUTPUT_TOKENS_PER_CALL = 8_000
 MIN_OUTPUT_TOKENS_PER_CALL = 2_000
-# Accounts that may choose the model; everyone else gets OPENAI_QUIZ_MODEL.
+# Accounts that may choose the model; everyone else gets QUIZ_GENERATION_MODEL.
 MODEL_CHOICE_LEVELS = (AccountLevel.SILVER, AccountLevel.GOLD)
 
 # A running job reports progress at least once per provider call (at most ~2.5 minutes), so one
@@ -71,7 +72,7 @@ PROGRESS = {
 
 
 def _ensure_can_generate(user):
-    require_api_key()
+    require_configured_provider()
     if user.account_type == AccountType.GUEST:
         raise AIUsageAccessDenied("guest_account")
     ensure_ai_access(user)
@@ -80,13 +81,16 @@ def _ensure_can_generate(user):
 def resolve_requested_model(user, requested: str | None) -> str:
     """Return the model id the user may use for quiz generation.
 
-    Silver and gold accounts may pick any active OpenAI model their level allows, either
-    in the request or through their saved model preference; other accounts, and a saved
-    preference that does not fit, fall back to OPENAI_QUIZ_MODEL.
+    Silver and gold accounts may pick any active model their level allows from a provider
+    quiz generation is configured for, either in the request or through their saved model
+    preference; other accounts, and a saved preference that does not fit, fall back to
+    QUIZ_GENERATION_MODEL.
     """
     if user.account_level not in MODEL_CHOICE_LEVELS:
         return ""
-    allowed = set(available_models_for_user(user).filter(provider=AIProvider.OPENAI).values_list("model", flat=True))
+    allowed = set(
+        available_models_for_user(user).filter(provider__in=configured_providers()).values_list("model", flat=True)
+    )
     if requested:
         if requested not in allowed:
             raise QuizGenerationInputError(
@@ -101,7 +105,7 @@ def resolve_requested_model(user, requested: str | None) -> str:
 
 
 def _model_for(job) -> str:
-    return job.requested_model or settings.OPENAI_QUIZ_MODEL
+    return job.requested_model or settings.QUIZ_GENERATION_MODEL
 
 
 def _expire_stale_jobs(user):
@@ -138,8 +142,8 @@ def start_quiz_generation(*, user, pdf_file, question_count, difficulty, model=N
     decision = check_quota(
         user,
         scope=AIUsageScope.QUIZ_GENERATION,
-        requested_model=requested_model or settings.OPENAI_QUIZ_MODEL,
-        available_providers={AIProvider.OPENAI},
+        requested_model=requested_model or settings.QUIZ_GENERATION_MODEL,
+        available_providers=configured_providers(),
         min_output_tokens=MIN_OUTPUT_TOKENS_PER_CALL,
     )
     if not decision["allowed"]:
@@ -283,14 +287,16 @@ def generate_quiz_from_pdf(
         user,
         estimated_input_tokens=sum(input_tokens),
         scope=AIUsageScope.QUIZ_GENERATION,
-        requested_model=requested_model or settings.OPENAI_QUIZ_MODEL,
-        available_providers={AIProvider.OPENAI},
+        requested_model=requested_model or settings.QUIZ_GENERATION_MODEL,
+        available_providers=configured_providers(),
         min_output_tokens=MIN_OUTPUT_TOKENS_PER_CALL * len(plan),
         max_output_tokens=MAX_OUTPUT_TOKENS_PER_CALL * len(plan),
     )
     if not decision["allowed"]:
         raise QuizGenerationQuotaExceeded(decision)
     model = decision["resolved_model"]
+    provider = decision["resolved_provider"]
+    client_factory, generate_quiz = adapter_for(provider)
     max_output_tokens = min(MAX_OUTPUT_TOKENS_PER_CALL, decision["suggested_max_output_tokens"] // len(plan))
 
     generating = PROGRESS[Stage.GENERATING]
@@ -299,7 +305,7 @@ def generate_quiz_from_pdf(
 
     generation_id = uuid4()
     results = []
-    with get_openai_client() as client, ThreadPoolExecutor(max_workers=len(plan)) as pool:
+    with client_factory() as client, ThreadPoolExecutor(max_workers=len(plan)) as pool:
         futures = {
             pool.submit(
                 generate_quiz,
@@ -326,6 +332,7 @@ def generate_quiz_from_pdf(
                 _record_chunk_usage(
                     user=user,
                     model=model,
+                    provider=provider,
                     generation_id=generation_id,
                     result=result,
                     question_count=question_count,
@@ -360,7 +367,7 @@ def generate_quiz_from_pdf(
     return quiz
 
 
-def _record_chunk_usage(*, user, model, generation_id, result, question_count, difficulty):
+def _record_chunk_usage(*, user, model, provider, generation_id, result, question_count, difficulty):
     # Calls that failed without reported usage are still logged, so admin error counts include them.
     record_usage(
         user=user,
@@ -371,6 +378,7 @@ def _record_chunk_usage(*, user, model, generation_id, result, question_count, d
         error=result.error,
         metadata={
             "generation_id": str(generation_id),
+            "provider": provider,
             "chunk": result.index,
             "question_count": question_count,
             "difficulty": difficulty,

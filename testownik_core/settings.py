@@ -79,9 +79,11 @@ JWT_COOKIE_DOMAIN = os.getenv("JWT_COOKIE_DOMAIN", None)
 
 CORS_ALLOW_CREDENTIALS = True
 
-# Server-side quiz generation. The model must be an active OpenAI entry in the AI model registry.
+# Server-side quiz generation calls OpenAI and/or Anthropic, whichever has a key. The default model
+# (used by accounts that cannot choose one) must be an active entry in the AI model registry.
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-OPENAI_QUIZ_MODEL = os.getenv("OPENAI_QUIZ_MODEL", "gpt-5.6-luna")
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
+QUIZ_GENERATION_MODEL = os.getenv("QUIZ_GENERATION_MODEL", os.getenv("OPENAI_QUIZ_MODEL", "gpt-5.6-luna"))
 
 # Application definition
 
