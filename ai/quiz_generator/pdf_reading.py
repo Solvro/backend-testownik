@@ -200,11 +200,14 @@ def child_main() -> None:
     sys.stdout.flush()
 
 
+RESULT_FIELDS = {"ok": ("text",), "unreadable": ("detail",), "error": ("code", "message")}
+
+
 def _valid_result(result) -> bool:
-    fields = {"ok": ("text",), "unreadable": ("detail",), "error": ("code", "message")}
-    return isinstance(result, dict) and all(
-        isinstance(result.get(name), str) for name in fields.get(result.get("status"), ("missing",))
-    )
+    if not isinstance(result, dict) or not isinstance(result.get("status"), str):
+        return False
+    required = RESULT_FIELDS.get(result["status"])
+    return required is not None and all(isinstance(result.get(name), str) for name in required)
 
 
 def _reader_unavailable() -> QuizGenerationUnavailable:
@@ -255,7 +258,8 @@ def read_pdf(file_obj) -> str:
         raise _reader_unavailable()
 
     if result["status"] == "ok":
-        return result["text"]
+        # pypdf can decode lone surrogates, which the provider request cannot encode as UTF-8.
+        return result["text"].encode("utf-8", "replace").decode()
     if result["status"] == "unreadable":
         logger.info("Could not read uploaded PDF: %s", result["detail"])
         raise QuizGenerationInputError("invalid_pdf", "The PDF could not be read.")

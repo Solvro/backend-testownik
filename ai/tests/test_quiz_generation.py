@@ -712,7 +712,14 @@ class PDFReadingLimitTests(SimpleTestCase):
             read_pdf(io.BytesIO(make_pdf("Fotosynteza")))
 
     def test_malformed_reader_output_is_a_service_error(self):
-        for stdout in (b"0", b'{"status": "ok"}', b'{"status": "error", "code": "x"}', b"not json"):
+        for stdout in (
+            b"0",
+            b'{"status": "ok"}',
+            b'{"status": "error", "code": "x"}',
+            b'{"status": [], "text": "x"}',
+            b'{"status": "unknown", "missing": "x"}',
+            b"not json",
+        ):
             completed = subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr=b"")
             with (
                 self.subTest(stdout=stdout),
@@ -735,6 +742,17 @@ class PDFReadingLimitTests(SimpleTestCase):
             self.assertIn("Fotosynteza", read_pdf(io.BytesIO(noisy)))
 
         self.assertEqual(completed[0].stderr, b"")
+
+    def test_lone_surrogates_in_extracted_text_are_replaced(self):
+        completed = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=b'{"status": "ok", "text": "Foto\\ud800synteza"}', stderr=b""
+        )
+
+        with patch("ai.quiz_generator.pdf_reading.subprocess.run", return_value=completed):
+            text = read_pdf(io.BytesIO(make_pdf("Fotosynteza")))
+
+        self.assertEqual(text, "Foto?synteza")
+        text.encode("utf-8")
 
 
 def font_table_pdf(*, font_refs: int) -> bytes:
