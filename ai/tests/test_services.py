@@ -1111,7 +1111,6 @@ class AIUsageServicesTests(TestCase):
             AIRequest.Status.PROCESSING,
         )
 
-
     def test_claim_ai_request_rejects_duplicate_request_id(self):
         request_id = "quiz-request-duplicate"
 
@@ -1132,7 +1131,6 @@ class AIUsageServicesTests(TestCase):
             AIRequest.objects.filter(request_id=request_id).count(),
             1,
         )
-
 
     def test_claim_ai_request_rejects_request_id_from_another_user(self):
         request_id = "quiz-request-other-user"

@@ -12,9 +12,6 @@ from django.db.models import Count, Max, Q, Sum
 from django.db.models.functions import TruncDate
 from django.utils import timezone
 
-from ai_usage.quiz_generator.chunking import chunk_by_tokens
-from ai_usage.quiz_generator.pdf_reading import check_file_size, read_pdf
-from ai_usage.quiz_generator.quiz_generation import fix_quiz, generate_quiz
 from quizzes.services.operations import QuizOperationError, get_readable_quiz
 from users.models import AccountLevel, AccountType, UserSettings
 
@@ -32,7 +29,13 @@ from .models import (
 )
 from .quiz_generator.chunking import chunk_by_tokens
 from .quiz_generator.pdf_reading import check_file_size, read_pdf
-from .quiz_generator.quiz_generation import fix_quiz, generate_quiz
+from .quiz_generator.quiz_generation import (
+    QuizGenerationError,
+    fix_quiz,
+    generate_quiz,
+    get_openai_client,
+    get_quiz_model,
+)
 
 logger = logging.getLogger(__name__)
 SESSION_WINDOW = timedelta(hours=5)
@@ -46,6 +49,12 @@ class AIUsageAccessDenied(PermissionError):
     def __init__(self, code):
         self.code = code
         super().__init__(code)
+
+
+class AIQuotaExceeded(Exception):
+    def __init__(self, decision):
+        self.decision = decision
+        super().__init__("quota_exceeded")
 
 
 @dataclass(frozen=True)
@@ -807,116 +816,7 @@ def _message_text(content):
     )
 
 
-def generate_json_quiz_from_pdf(*, user, pdf_file, question_count=10, difficulty="medium", request_id):
-<<<<<<< HEAD
-    claim_ai_request(
-        user=user,
-        scope=AIUsageScope.QUIZ_GENERATION,
-        request_id=request_id,
-    )
-
-    try:
-        check_quota(
-            user=user,
-            scope=AIUsageScope.QUIZ_GENERATION
-        )
-
-        # read PDF file and chunk it
-        check_file_size(pdf_file)
-        text = read_pdf(pdf_file)
-        blocks = [b.strip() for b in text.replace("\r", "").split("\n\n") if b.strip()]
-        chunks = chunk_by_tokens(blocks)
-
-        total_chunks = len(chunks)
-        if total_chunks == 0:
-            raise ValueError("No readable content found.")
-
-        all_questions = []
-
-        # generate quiz
-        aggregated_usage = {
-            "model": None,
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cached_tokens": 0,
-        }
-
-        base_questions_per_chunk = question_count // total_chunks
-        leftovers = question_count % total_chunks
-
-        for chunk in chunks:
-            questions_to_generate = base_questions_per_chunk
-
-            if leftovers > 0:
-                questions_to_generate += 1
-                leftovers -= 1
-
-            if questions_to_generate == 0:
-                continue
-
-            generated_quiz, usage_info = generate_quiz(chunk["text"], questions_to_generate, difficulty)
-
-            quiz_dict = generated_quiz.model_dump() if hasattr(generated_quiz, "model_dump") else generated_quiz
-
-            questions = quiz_dict.get("questions", [])
-            all_questions.extend(questions)
-
-            if usage_info:
-                aggregated_usage["model"] = usage_info.get("model", aggregated_usage["model"])
-                aggregated_usage["input_tokens"] += usage_info.get("input_tokens", 0)
-                aggregated_usage["output_tokens"] += usage_info.get("output_tokens", 0)
-                aggregated_usage["cached_tokens"] += usage_info.get("cached_tokens", 0)
-
-        raw_quiz = {
-            "title": "Generated Quiz",
-            "description": "This quiz was generated from the provided PDF content.",
-            "version": "1.0",
-            "questions": all_questions,
-        }
-
-        final_quiz = fix_quiz(raw_quiz)
-
-        record_usage(
-            user=user,
-            scope=AIUsageScope.QUIZ_GENERATION,
-            model=aggregated_usage["model"],
-            input_tokens=aggregated_usage["input_tokens"],
-            output_tokens=aggregated_usage["output_tokens"],
-            cached_tokens=aggregated_usage["cached_tokens"],
-            request_id=request_id,
-            metadata={
-                "question_count": len(all_questions),
-                "difficulty": difficulty,
-            },
-        )
-
-        AIRequest.objects.filter(
-            request_id=request_id,
-            user=user,
-        ).update(
-            status=AIRequest.Status.COMPLETED,
-            result=final_quiz,
-        )
-
-        return final_quiz
-
-    except Exception as exc:
-        AIRequest.objects.filter(
-            request_id=request_id,
-            user=user,
-        ).update(
-            status=AIRequest.Status.FAILED,
-            error=str(exc)
-        )
-        raise
-
-
-def claim_ai_request(
-        *,
-        user,
-        scope,
-        request_id
-    ) -> AIRequest:
+def claim_ai_request(*, user, scope, request_id) -> AIRequest:
     try:
         with transaction.atomic():
             return AIRequest.objects.create(
@@ -929,96 +829,111 @@ def claim_ai_request(
         existing = AIRequest.objects.get(request_id=request_id)
 
         if existing.user_id != user.id:
-            raise ValueError("Request ID already belongs to another user")
-
-        if existing.status == AIRequest.Status.PROCESSING:
-            raise ValueError(
-                f"Request {request_id} is already being processed."
-            )
-
-        if existing.status == AIRequest.Status.COMPLETED:
-            raise ValueError(
-                f"Request {request_id} has already been completed."
-            )
+            raise ValueError("Request ID already belongs to another user") from None
 
         if existing.status == AIRequest.Status.FAILED:
-            raise ValueError(
-                f"Request {request_id} has already failed."
+            # allow retrying a failed request with the same id
+            reclaimed = AIRequest.objects.filter(
+                pk=existing.pk,
+                user=user,
+                status=AIRequest.Status.FAILED,
+            ).update(status=AIRequest.Status.PROCESSING, error="")
+            if reclaimed:
+                return existing
+
+        if existing.status == AIRequest.Status.COMPLETED:
+            raise ValueError(f"Request {request_id} has already been completed.") from None
+
+        raise ValueError(f"Request {request_id} is already being processed.") from None
+
+
+def generate_json_quiz_from_pdf(*, user, pdf_file, question_count=10, difficulty="medium", request_id):
+    # check if the user has access to the quiz generation model
+    ai_model = get_quiz_model()
+    if not available_models_for_user(user).filter(model=ai_model.model).exists():
+        raise QuizGenerationError("Quiz generation is not available for this account.")
+
+    decision = check_quota(
+        user,
+        scope=AIUsageScope.QUIZ_GENERATION,
+        requested_model=ai_model.model,
+    )
+    if not decision["allowed"]:
+        raise AIQuotaExceeded(decision)
+
+    claim_ai_request(user=user, scope=AIUsageScope.QUIZ_GENERATION, request_id=request_id)
+
+    try:
+        # read PDF file and chunk it
+        check_file_size(pdf_file)
+        text = read_pdf(pdf_file)
+        blocks = [b.strip() for b in text.replace("\r", "").split("\n\n") if b.strip()]
+        chunks = chunk_by_tokens(blocks)
+
+        total_chunks = len(chunks)
+        if total_chunks == 0:
+            raise QuizGenerationError("No readable content found.")
+
+        client = get_openai_client()
+        all_questions = []
+        usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}
+
+        base_questions_per_chunk = question_count // total_chunks
+        leftovers = question_count % total_chunks
+
+        for chunk in chunks:
+            questions_to_generate = base_questions_per_chunk
+            if leftovers > 0:
+                questions_to_generate += 1
+                leftovers -= 1
+
+            if questions_to_generate == 0:
+                continue
+
+            generated_quiz, usage_info = generate_quiz(
+                chunk["text"],
+                questions_to_generate,
+                difficulty,
+                client=client,
+                ai_model=ai_model,
             )
 
-        raise ValueError(
-            f"Request {request_id} has already been processed."
+            quiz_dict = generated_quiz.model_dump() if hasattr(generated_quiz, "model_dump") else generated_quiz
+            all_questions.extend(quiz_dict.get("questions", []))
+
+            if usage_info:
+                for key in usage:
+                    usage[key] += usage_info.get(key, 0)
+
+        final_quiz = fix_quiz(
+            {
+                "title": "Generated Quiz",
+                "description": "This quiz was generated from the provided PDF content.",
+                "version": "1.0",
+                "questions": all_questions,
+            }
         )
-=======
 
-    # read PDF file and chunk it
-    check_file_size(pdf_file)
-    text = read_pdf(pdf_file)
-    blocks = [b.strip() for b in text.replace("\r", "").split("\n\n") if b.strip()]
-    chunks = chunk_by_tokens(blocks)
+        record_usage(
+            user=user,
+            scope=AIUsageScope.QUIZ_GENERATION,
+            model=ai_model.model,
+            input_tokens=usage["input_tokens"],
+            output_tokens=usage["output_tokens"],
+            cache_read_tokens=usage["cache_read_tokens"],
+            request_id=request_id,
+            metadata={"question_count": len(all_questions), "difficulty": difficulty},
+        )
 
-    total_chunks = len(chunks)
-    if total_chunks == 0:
-        raise ValueError("No readable content found.")
+        AIRequest.objects.filter(request_id=request_id, user=user).update(
+            status=AIRequest.Status.COMPLETED,
+            result=final_quiz,
+        )
+        return final_quiz
 
-    all_questions = []
-
-    # generate quiz
-    aggregated_usage = {
-        "model": None,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_read_tokens": 0,
-    }
-
-    base_questions_per_chunk = question_count // total_chunks
-    leftovers = question_count % total_chunks
-
-    for chunk in chunks:
-        questions_to_generate = base_questions_per_chunk
-
-        if leftovers > 0:
-            questions_to_generate += 1
-            leftovers -= 1
-
-        if questions_to_generate == 0:
-            continue
-
-        generated_quiz, usage_info = generate_quiz(chunk["text"], questions_to_generate, difficulty)
-
-        quiz_dict = generated_quiz.model_dump() if hasattr(generated_quiz, "model_dump") else generated_quiz
-
-        questions = quiz_dict.get("questions", [])
-        all_questions.extend(questions)
-
-        if usage_info:
-            aggregated_usage["model"] = usage_info.get("model", aggregated_usage["model"])
-            aggregated_usage["input_tokens"] += usage_info.get("input_tokens", 0)
-            aggregated_usage["output_tokens"] += usage_info.get("output_tokens", 0)
-            aggregated_usage["cache_read_tokens"] += usage_info.get("cache_read_tokens", 0)
-
-    raw_quiz = {
-        "title": "Generated Quiz",
-        "description": "This quiz was generated from the provided PDF content.",
-        "version": "1.0",
-        "questions": all_questions,
-    }
-
-    final_quiz = fix_quiz(raw_quiz)
-
-    record_usage(
-        user=user,
-        scope=AIUsageScope.QUIZ_GENERATION,
-        model=aggregated_usage["model"],
-        input_tokens=aggregated_usage["input_tokens"],
-        output_tokens=aggregated_usage["output_tokens"],
-        cache_read_tokens=aggregated_usage["cache_read_tokens"],
-        request_id=request_id,
-        metadata={
-            "question_count": len(all_questions),
-            "difficulty": difficulty,
-        },
-    )
-
-    return final_quiz
->>>>>>> d23915c0bcb03e444827cf71aa9cd72acbe73f84
+    except Exception as exc:
+        AIRequest.objects.filter(request_id=request_id, user=user).update(
+            status=AIRequest.Status.FAILED,
+            error=str(exc)[:500],
+        )
+        raise
