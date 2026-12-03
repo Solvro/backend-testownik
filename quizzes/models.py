@@ -6,6 +6,7 @@ from django.db import models
 from django.db.models import ProtectedError, Q, UniqueConstraint
 from django.utils import timezone
 
+from quizzes.services.search import normalize_search_text
 from users.models import StudyGroup, User
 
 QUIZ_VISIBILITY_CHOICES = [
@@ -146,6 +147,10 @@ class Quiz(models.Model):
     deleted_at = models.DateTimeField(null=True, blank=True, db_index=True)
     folder = models.ForeignKey(Folder, on_delete=models.PROTECT, related_name="quizzes")
 
+    # oczyszczone kopie editable=False ukrywa w adminie
+    search_title = models.CharField(max_length=255, blank=True, default="", editable=False)
+    search_description = models.TextField(blank=True, default="", editable=False)
+
     class Meta:
         ordering = ["-created_at"]
         verbose_name = "quiz"
@@ -153,6 +158,16 @@ class Quiz(models.Model):
 
     def __str__(self):
         return self.title or f"Quiz {self.id}"
+
+    # zapisywanie przy zapisie quizu oczyszczonych kopii tytułu i opisu quizu do wyszukiwania
+    def save(self, *args, **kwargs):
+        self.search_title = normalize_search_text(self.title)
+        self.search_description = normalize_search_text(self.description)
+        update_fields = kwargs.get("update_fields")
+        # update_fields kopie zapisują się razem z tytułem i opisem
+        if update_fields is not None and ({"title", "description"} & set(update_fields)):
+            kwargs["update_fields"] = {*update_fields, "search_title", "search_description"}
+        super().save(*args, **kwargs)
 
     def get_average_rating(self):
         return self.ratings.aggregate(avg=models.Avg("score"))["avg"]
