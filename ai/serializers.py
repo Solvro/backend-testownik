@@ -1,5 +1,6 @@
 from decimal import Decimal
 
+from django.core.validators import FileExtensionValidator
 from django.db import transaction
 from django.db.models import Max
 from rest_framework import serializers
@@ -484,3 +485,13 @@ class AdminStatsSerializer(serializers.Serializer):
     top_users = AdminStatsTopUserSerializer(many=True)
     daily = AdminStatsDailySerializer(many=True)
     limits_enabled = serializers.BooleanField()
+
+
+class GenerateQuizFromPDFSerializer(serializers.Serializer):
+    pdf_file = serializers.FileField(
+        allow_empty_file=False,
+        validators=[FileExtensionValidator(["pdf"])],
+    )
+    question_count = serializers.IntegerField(min_value=1, max_value=100, default=10)
+    difficulty = serializers.ChoiceField(choices=("easy", "medium", "hard"), default="medium")
+    request_id = serializers.CharField(max_length=100)
