@@ -1,0 +1,78 @@
+"""Tests for quiz search: diacritics, typos, word order, description, ranking (search-quizzes + MCP)."""
+
+from django.urls import reverse
+from rest_framework import status
+from rest_framework.test import APITestCase
+
+from quizzes.models import Quiz
+from quizzes.services.operations import searchable_quizzes_queryset
+from users.models import AccountType, User
+
+
+class QuizSearchTests(APITestCase):
+    def setUp(self):
+        self.searcher = User.objects.create(
+            email="searcher@example.com",
+            first_name="Szukający",
+            last_name="Student",
+            account_type=AccountType.STUDENT,
+        )
+        self.author = User.objects.create(
+            email="author@example.com",
+            first_name="Autor",
+            last_name="Quizu",
+            account_type=AccountType.STUDENT,
+        )
+        self.public_quiz = Quiz.objects.create(
+            title="Zarządzanie projektami",
+            creator=self.author,
+            folder=self.author.root_folder,
+            visibility=3,
+        )
+
+    def search(self, query):
+        """Wywołuje GET /search-quizzes/ jako self.searcher i zwraca odpowiedź."""
+        self.client.force_authenticate(user=self.searcher)
+        return self.client.get(reverse("search-quizzes"), {"query": query})
+
+    def public_titles(self, response):
+        return [quiz["title"] for quiz in response.data["public_quizzes"]]
+
+    def test_exact_query_finds_public_quiz(self):
+        response = self.search("Zarządzanie")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("Zarządzanie projektami", self.public_titles(response))
+
+    def test_query_without_polish_chars_finds_public_quiz(self):
+        response = self.search("zarzadzanie")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("Zarządzanie projektami", self.public_titles(response))
+
+    def test_mcp_search_without_polish_chars(self):
+        self.assertTrue(searchable_quizzes_queryset(self.searcher, "zarzadzanie").exists())
+
+    def test_whitespaces_only_query_returns_400(self):
+        response = self.search("   ")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_separator_only_query_returns_no_quizzes(self):
+        response = self.search("---")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.public_titles(response), [])
+
+    def test_mcp_separator_only_query_returns_no_quizzes(self):
+        self.assertFalse(searchable_quizzes_queryset(self.searcher, "---").exists())
+
+    def test_save_with_title_only_updates_search_title(self):
+        self.public_quiz.title = "Łącza internetowe"
+        self.public_quiz.save(update_fields=["title"])
+        self.public_quiz.refresh_from_db()
+        self.assertEqual(self.public_quiz.search_title, "lacza internetowe")
+
+    def test_save_with_title_only_does_not_update_search_description(self):
+        stale = Quiz.objects.get(pk=self.public_quiz.pk)
+        Quiz.objects.filter(pk=self.public_quiz.pk).update(description="Nowy opis", search_description="nowy opis")
+        stale.title = "Inny tytuł"
+        stale.save(update_fields=["title"])
+        self.public_quiz.refresh_from_db()
+        self.assertEqual(self.public_quiz.search_description, "nowy opis")

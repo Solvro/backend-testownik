@@ -18,6 +18,7 @@ from quizzes.models import (
 )
 from quizzes.permissions import DELETED_QUIZ_MESSAGE, not_guest_owned_q, quiz_is_deleted, user_has_quiz_read_access
 from quizzes.services.normalizer import normalize
+from quizzes.services.search import normalize_search_text
 
 PUBLIC_VISIBILITY = 3
 UNSET = object()
@@ -56,7 +57,10 @@ def owned_quizzes_queryset(user):
 
 
 def searchable_quizzes_queryset(user, query: str):
-    base = Quiz.objects.filter(title__icontains=query).exclude(folder__folder_type=FolderType.TRASH)
+    term = normalize_search_text(query)
+    if not term:
+        return Quiz.objects.none()
+    base = Quiz.objects.filter(search_title__contains=term).exclude(folder__folder_type=FolderType.TRASH)
     return (
         base.filter(
             Q(folder__owner=user)
@@ -79,27 +83,36 @@ def searchable_quizzes_queryset(user, query: str):
 
 
 def grouped_search_quizzes(user, query: str, *, include_public: bool):
+    term = normalize_search_text(query)
+    if not term:
+        return {
+            "user_quizzes": [],
+            "shared_quizzes": [],
+            "group_quizzes": [],
+            "public_quizzes": [],
+        }
+
     active_quiz_filter = ~Q(folder__folder_type=FolderType.TRASH)
     active_shared_quiz_filter = ~Q(quiz__folder__folder_type=FolderType.TRASH)
-    user_quizzes = Quiz.objects.filter(active_quiz_filter, creator=user, title__icontains=query).select_related(
+    user_quizzes = Quiz.objects.filter(active_quiz_filter, creator=user, search_title__contains=term).select_related(
         "creator"
     )
     shared_quizzes = SharedQuiz.objects.filter(
         active_shared_quiz_filter,
         user=user,
-        quiz__title__icontains=query,
+        quiz__search_title__contains=term,
         quiz__visibility__gte=1,
     ).select_related("quiz__creator")
     group_quizzes = SharedQuiz.objects.filter(
         active_shared_quiz_filter,
         study_group__in=user.study_groups.all(),
-        quiz__title__icontains=query,
+        quiz__search_title__contains=term,
         quiz__visibility__gte=1,
     ).select_related("quiz__creator")
     public_quizzes = Quiz.objects.none()
     if include_public:
         public_quizzes = Quiz.objects.filter(
-            active_quiz_filter, not_guest_owned_q(), title__icontains=query, visibility__gte=PUBLIC_VISIBILITY
+            active_quiz_filter, not_guest_owned_q(), search_title__contains=term, visibility__gte=PUBLIC_VISIBILITY
         ).select_related("creator")
     return {
         "user_quizzes": user_quizzes,
