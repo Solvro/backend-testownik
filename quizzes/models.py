@@ -147,8 +147,7 @@ class Quiz(models.Model):
     deleted_at = models.DateTimeField(null=True, blank=True, db_index=True)
     folder = models.ForeignKey(Folder, on_delete=models.PROTECT, related_name="quizzes")
 
-    # oczyszczone kopie editable=False ukrywa w adminie
-    search_title = models.CharField(max_length=255, blank=True, default="", editable=False)
+    search_title = models.TextField(blank=True, default="", editable=False)
     search_description = models.TextField(blank=True, default="", editable=False)
 
     class Meta:
@@ -159,14 +158,21 @@ class Quiz(models.Model):
     def __str__(self):
         return self.title or f"Quiz {self.id}"
 
-    # zapisywanie przy zapisie quizu oczyszczonych kopii tytułu i opisu quizu do wyszukiwania
     def save(self, *args, **kwargs):
-        self.search_title = normalize_search_text(self.title)
-        self.search_description = normalize_search_text(self.description)
         update_fields = kwargs.get("update_fields")
-        # update_fields kopie zapisują się razem z tytułem i opisem
-        if update_fields is not None and ({"title", "description"} & set(update_fields)):
-            kwargs["update_fields"] = {*update_fields, "search_title", "search_description"}
+        if update_fields is None:
+            self.search_title = normalize_search_text(self.title)
+            self.search_description = normalize_search_text(self.description)
+        else:
+            update_fields = set(update_fields)
+            if "title" in update_fields:
+                self.search_title = normalize_search_text(self.title)
+                update_fields.add("search_title")
+            if "description" in update_fields:
+                self.search_description = normalize_search_text(self.description)
+                update_fields.add("search_description")
+            kwargs["update_fields"] = update_fields
+
         super().save(*args, **kwargs)
 
     def get_average_rating(self):

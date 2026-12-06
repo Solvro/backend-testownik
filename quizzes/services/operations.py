@@ -58,6 +58,8 @@ def owned_quizzes_queryset(user):
 
 def searchable_quizzes_queryset(user, query: str):
     term = normalize_search_text(query)
+    if not term:
+        return Quiz.objects.none()
     base = Quiz.objects.filter(search_title__contains=term).exclude(folder__folder_type=FolderType.TRASH)
     return (
         base.filter(
@@ -80,9 +82,16 @@ def searchable_quizzes_queryset(user, query: str):
     )
 
 
-# czy tytuł zawiera zawiera to co wpisano zamienione na czy oczysczony tytuł zawiera oczyszczone zapytanie
 def grouped_search_quizzes(user, query: str, *, include_public: bool):
     term = normalize_search_text(query)
+    if not term:
+        return {
+            "user_quizzes": [],
+            "shared_quizzes": [],
+            "group_quizzes": [],
+            "public_quizzes": [],
+        }
+
     active_quiz_filter = ~Q(folder__folder_type=FolderType.TRASH)
     active_shared_quiz_filter = ~Q(quiz__folder__folder_type=FolderType.TRASH)
     user_quizzes = Quiz.objects.filter(active_quiz_filter, creator=user, search_title__contains=term).select_related(
