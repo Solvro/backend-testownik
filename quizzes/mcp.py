@@ -28,6 +28,7 @@ from quizzes.services.operations import (
     get_readable_folder,
     get_readable_quiz,
     get_readable_session,
+    move_quiz_to_folder,
     owned_folders_queryset,
     owned_quizzes_queryset,
     record_quiz_answer,
@@ -682,3 +683,18 @@ class FolderTools(AnnotatedMCPToolset):
             "limit": limit,
             "offset": offset,
         }
+
+    @tool_annotations(title="Add quiz to folder", read_only=False, destructive=False, idempotent=True)
+    def add_quiz_to_folder(self, quiz_id: str, folder_id: str) -> dict:
+        """Move an owned quiz into a target folder you own.
+        Moves the quiz instead of copying or creating a duplicate library entry.
+        Repeating the call with the same quiz_id and folder_id is idempotent.
+        Returns quiz_id, folder_id, and status, or an error if not found or denied.
+        """
+        _require_scope(self.request, "quizzes:write")
+        try:
+            quiz, destination_folder = move_quiz_to_folder(self.request.user, quiz_id, folder_id)
+        except QuizOperationError as exc:
+            return _operation_error(exc)
+
+        return {"quiz_id": str(quiz.id), "folder_id": str(destination_folder.id), "status": "moved"}
