@@ -141,6 +141,8 @@ class AccountLevelGrantApiTests(APITestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["id"], str(grant.pk))
+        self.assertIn("created_by_email", response.data)
+        self.assertIsNone(response.data["created_by_email"])
 
     def test_non_manager_cannot_list_or_grant(self):
         non_manager = User.objects.create_user(email="non-manager@example.com", password="pass")

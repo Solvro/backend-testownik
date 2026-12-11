@@ -273,7 +273,7 @@ class AccountLevelGrantSerializer(serializers.ModelSerializer):
     Serializes a single account level grant for the admin panel list and detail views.
     """
 
-    created_by_email = serializers.EmailField(source="created_by.email", read_only=True)
+    created_by_email = serializers.EmailField(source="created_by.email", read_only=True, allow_null=True)
 
     class Meta:
         model = AccountLevelGrant
