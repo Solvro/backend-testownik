@@ -14,6 +14,7 @@ from oauth2_provider.oauth2_validators import is_valid_resource_uri
 from oauth2_provider.scopes import get_scopes_backend
 from oauth2_provider.views.mixins import OAuthLibMixin
 from rest_framework import mixins, viewsets
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -111,7 +112,7 @@ class AuthorizationRequestAPIView(OAuthLibMixin, APIView):
         if request.user.account_type != AccountType.GUEST:
             return None
         logger.info("Guest user tried to authorize an OAuth client: user_id=%s", request.user.pk)
-        return Response({"error": GUEST_NOT_ALLOWED_MESSAGE, "code": GUEST_NOT_ALLOWED_CODE}, status=403)
+        raise PermissionDenied(detail=GUEST_NOT_ALLOWED_MESSAGE, code=GUEST_NOT_ALLOWED_CODE)
 
     def _request_with_authorization_params(self, request, params):
         raw_request = request._request
@@ -154,7 +155,7 @@ class AuthorizationRequestAPIView(OAuthLibMixin, APIView):
             oauth_error = error.oauthlib_error
             if getattr(oauth_error, "redirect_uri", None):
                 return None, None, Response({"redirect_url": _oauth_error_redirect_url(oauth_error)})
-            return None, None, Response({"error": _friendly_oauth_error_message(error)}, status=400)
+            raise ValidationError(_friendly_oauth_error_message(error))
         except Exception:
             logger.exception("Unexpected OAuth authorization request validation failure: client_id=%s", client_id)
             raise
@@ -165,7 +166,7 @@ class AuthorizationRequestAPIView(OAuthLibMixin, APIView):
         if isinstance(resources, str):
             resources = [resources]
         if not all(is_valid_resource_uri(resource) for resource in resources):
-            return None, None, Response({"error": "Invalid resource indicator."}, status=400)
+            raise ValidationError("Invalid resource indicator.")
         if resources:
             credentials["resource"] = resources
 
@@ -182,7 +183,7 @@ class AuthorizationRequestAPIView(OAuthLibMixin, APIView):
 
         application = self._get_application(credentials["client_id"])
         if application is None:
-            return Response({"error": "Invalid OAuth client."}, status=400)
+            raise ValidationError("Invalid OAuth client.")
 
         all_scopes = get_scopes_backend().get_all_scopes()
         return Response(
@@ -204,7 +205,7 @@ class AuthorizationRequestAPIView(OAuthLibMixin, APIView):
         serializer = AuthorizationDecisionSerializer(data=request.data)
         if not serializer.is_valid():
             logger.warning("Invalid OAuth authorization decision payload: errors=%s", serializer.errors)
-            return Response({"error": serializer.errors}, status=400)
+            raise ValidationError(serializer.errors)
 
         authorization_params = serializer.validated_data["authorization_params"]
         scopes, credentials, error_response = self._validate_params(request, authorization_params)
@@ -220,7 +221,7 @@ class AuthorizationRequestAPIView(OAuthLibMixin, APIView):
                 approved_scopes,
                 scopes,
             )
-            return Response({"error": "Approved scopes must be a subset of the requested scopes."}, status=400)
+            raise ValidationError("Approved scopes must be a subset of the requested scopes.")
 
         allow = serializer.validated_data["allow"]
         scope_string = " ".join(approved_scopes)
@@ -245,7 +246,7 @@ class AuthorizationRequestAPIView(OAuthLibMixin, APIView):
             oauth_error = error.oauthlib_error
             if getattr(oauth_error, "redirect_uri", None):
                 return Response({"redirect_url": _oauth_error_redirect_url(oauth_error)})
-            return Response({"error": _friendly_oauth_error_message(error)}, status=400)
+            raise ValidationError(_friendly_oauth_error_message(error))
         except Exception:
             logger.exception(
                 "Unexpected OAuth authorization response creation failure: client_id=%s",
@@ -336,11 +337,11 @@ class AuthorizedAppsViewSet(mixins.ListModelMixin, mixins.DestroyModelMixin, vie
     def destroy(self, request, *args, **kwargs):
         client_id = kwargs.get(self.lookup_url_kwarg)
         if not client_id:
-            return Response({"error": "client_id is required"}, status=400)
+            raise ValidationError("client_id is required")
         try:
             return super().destroy(request, *args, **kwargs)
         except Http404:
-            return Response({"error": "No tokens found for this app"}, status=404)
+            raise NotFound("No tokens found for this app")
 
     def get_object(self):
         client_id = self.kwargs.get(self.lookup_url_kwarg)

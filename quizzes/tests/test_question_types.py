@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 from django.urls import reverse
 from rest_framework import status
+from rest_framework.exceptions import APIException
 from rest_framework.test import APITestCase
 
 from quizzes.mcp import QuizTools, StudyTools
@@ -243,16 +244,16 @@ class QuestionTypesTestCase(APITestCase):
             quiz=self.quiz, order=5, text="Pytanie bez odpowiedzi", type=QuestionType.OPEN
         )
 
-        response = self.client.post(
-            self.url,
-            {
-                "question_id": str(question.id),
-                "selected_answers": ["cokolwiek"],
-            },
-            format="json",
-        )
-
-        self.assertEqual(response.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        with self.assertRaises(APIException) as context:
+            self.client.post(
+                self.url,
+                {
+                    "question_id": str(question.id),
+                    "selected_answers": ["cokolwiek"],
+                },
+                format="json",
+            )
+        self.assertEqual(context.exception.detail, "Question has no correct answer")
 
     # -------------------------
     # TRUE/FALSE

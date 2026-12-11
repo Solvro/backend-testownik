@@ -5,7 +5,7 @@ from django.db.models import Q
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiExample, OpenApiResponse, extend_schema
 from rest_framework import mixins, permissions, viewsets
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.generics import GenericAPIView
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -148,16 +148,14 @@ class CurrentUserView(GenericAPIView):
 
         disallowed = set(data) - allowed_fields_patch
         if disallowed:
-            return Response(
-                f"Field '{next(iter(disallowed))}' is not allowed to be updated",
-                status=400,
-            )
+            raise ValidationError(f"Field '{next(iter(disallowed))}' is not allowed to be updated")
 
         serializer = self.get_serializer(request.user, data=data, partial=True)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=400)
+
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+
+        return Response(serializer.data)
 
 
 class UserPhotoView(APIView):
@@ -184,16 +182,14 @@ class UserPhotoView(APIView):
         if request.user.account_type == AccountType.GUEST:
             raise PermissionDenied("Guest users cannot update their profile.")
         if "photo" not in request.FILES:
-            return Response({"error": "No photo provided"}, status=400)
+            raise ValidationError("No photo provided")
 
         try:
             processed_file, width, height, content_type = process_uploaded_image(request.FILES["photo"])
         except Exception:
             # Truncated images pass verify() and only fail while decoding (OSError etc.).
             logger.warning("Photo upload failed for user %s", request.user.id, exc_info=True)
-            return Response(
-                {"error": "Invalid image file. Accepted formats: JPEG, PNG, GIF, WEBP, AVIF (max 10MB)."}, status=400
-            )
+            raise ValidationError("Invalid image file. Accepted formats: JPEG, PNG, GIF, WEBP, AVIF (max 10MB).")
 
         img = UploadedImage.objects.create(
             image=processed_file,
@@ -361,7 +357,6 @@ class DeleteAccountView(APIView):
                 "properties": {
                     "transfer_to_user_id": {"type": "string", "format": "uuid"},
                 },
-                "required": [],
             }
         },
         responses={
@@ -389,12 +384,9 @@ class DeleteAccountView(APIView):
             try:
                 transfer_to_user = User.objects.get(id=transfer_to_user_id)
             except User.DoesNotExist:
-                return Response({"error": "User to transfer quizzes to not found"}, status=404)
+                raise NotFound("User to transfer quizzes to not found")
             if transfer_to_user.root_folder is None:
-                return Response(
-                    {"error": "Transfer target user has no root folder"},
-                    status=400,
-                )
+                raise ValidationError("Transfer target user has no root folder")
 
         with transaction.atomic():
             if transfer_to_user is not None:

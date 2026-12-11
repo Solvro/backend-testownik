@@ -115,7 +115,8 @@ class QuizRatingViewSetTestCase(TestCase):
             {"quiz": self.quiz.id, "score": 3},
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("non_field_errors", response.data)
+        self.assertEqual(response.data["type"], "validation_error")
+        self.assertIn("non_field_errors", [e.get("attr") for e in response.data.get("errors", [])])
 
     def test_rating_survives_account_deletion(self):
         rating = QuizRating.objects.create(user=self.other_user, quiz=self.quiz, score=2)
