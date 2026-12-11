@@ -35,6 +35,7 @@ from oauth_integrations.models import OAuthApplicationMetadata
 
 from .account_levels import annotate_effective_account_level, get_effective_account_level
 from .models import (
+    AccountLevel,
     AccountLevelGrant,
     CourseClassType,
     EmailLoginToken,
@@ -83,6 +84,19 @@ class BanUsersForm(forms.Form):
     )
 
 
+class EffectiveAccountLevelFilter(admin.SimpleListFilter):
+    title = "Account level"
+    parameter_name = "effective_account_level"
+
+    def lookups(self, request, model_admin):
+        return AccountLevel.choices
+
+    def queryset(self, request, queryset):
+        if self.value():
+            return queryset.filter(_effective_account_level=self.value())
+        return queryset
+
+
 @admin.register(User)
 class UserAdmin(ModelAdmin):
     form = UserAdminForm
@@ -102,7 +116,7 @@ class UserAdmin(ModelAdmin):
     ]
     list_filter = [
         "account_type",
-        "account_level",
+        EffectiveAccountLevelFilter,
         "is_banned",
         "is_staff",
         "is_superuser",
