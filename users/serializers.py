@@ -143,7 +143,7 @@ class UserSerializer(serializers.ModelSerializer):
             "account_level_details",
         ]
 
-    @extend_schema_field(serializers.CharField())
+    @extend_schema_field(serializers.ChoiceField(choices=AccountLevel.choices))
     def get_account_level(self, obj: User) -> str:
         return self._get_account_level_state(obj).effective_level.value
 
@@ -178,7 +178,7 @@ class PublicUserSerializer(serializers.ModelSerializer):
         model = User
         fields = ["id", "full_name", "photo", "account_type", "account_level"]
 
-    @extend_schema_field(serializers.CharField())
+    @extend_schema_field(serializers.ChoiceField(choices=AccountLevel.choices))
     def get_account_level(self, obj: User) -> str:
         return get_effective_account_level(obj).value
 
