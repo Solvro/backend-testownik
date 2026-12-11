@@ -47,10 +47,6 @@ class AnswerResult:
     selected_answers: list
 
 
-def owned_folders_queryset(user):
-    return Folder.objects.filter(owner=user).prefetch_related("quizzes", "subfolders").order_by("-created_at")
-
-
 def owned_quizzes_queryset(user):
     return (
         Quiz.objects.filter(folder__owner=user, folder__folder_type=FolderType.REGULAR)
@@ -307,3 +303,46 @@ def record_quiz_answer(
         was_correct=was_correct,
         selected_answers=list(recorded_answers),
     )
+
+
+def owned_folders_queryset(user):
+    return Folder.objects.filter(owner=user).prefetch_related("quizzes", "subfolders").order_by("-created_at")
+
+
+def folder_quizzes_queryset(folder):
+    return (
+        Quiz.objects.filter(folder=folder)
+        .select_related("creator")
+        .annotate(questions_count=Count("questions"))
+        .order_by("-created_at")
+    )
+
+
+def _folder_access_predicate(user):
+    return Q(owner=user) | Q(shares__user=user) | Q(shares__study_group__in=user.study_groups.all())
+
+
+def get_readable_folder(user, folder_id):
+    try:
+        folder = Folder.objects.get(pk=folder_id)
+    except (Folder.DoesNotExist, ValueError, TypeError, DjangoValidationError) as exc:
+        raise QuizOperationError("Folder not found", status_code=404) from exc
+
+    if folder.folder_type == FolderType.TRASH and folder.owner_id != user.id:
+        raise QuizOperationError("You do not have permission to access this folder", status_code=403)
+
+    accessible_folder_ids = set(Folder.objects.filter(_folder_access_predicate(user)).values_list("id", flat=True))
+
+    if folder.id in accessible_folder_ids:
+        return folder
+
+    current_parent_id = folder.parent_id
+    while current_parent_id is not None:
+        if current_parent_id in accessible_folder_ids:
+            return folder
+        parent_folder = Folder.objects.filter(pk=current_parent_id).first()
+        if not parent_folder:
+            break
+        current_parent_id = parent_folder.parent_id
+
+    raise QuizOperationError("You do not have permission to access this folder", status_code=403)

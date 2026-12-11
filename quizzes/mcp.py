@@ -20,10 +20,12 @@ from quizzes.serializers import (
 from quizzes.services.history import record_created, track_quiz_change
 from quizzes.services.operations import (
     QuizOperationError,
+    folder_quizzes_queryset,
     get_current_session_question,
     get_editable_question,
     get_editable_quiz,
     get_or_choose_session_question,
+    get_readable_folder,
     get_readable_quiz,
     get_readable_session,
     owned_folders_queryset,
@@ -620,22 +622,23 @@ class StudyTools(AnnotatedMCPToolset):
 class FolderTools(AnnotatedMCPToolset):
     _MAX_PAGINATION_LIMIT = 100
 
-    @tool_annotations(title="List user folders", read_only=True, destructive=False, idempotent=True)
-    def list_folders(self, limit: int = 50, offset: int = 0) -> dict:
-        """List folders owned by the current user with hierarchy metadata.
-
-        Returns paginated folders (id as UUID, name, parent UUID or null,
-        subfolders UUIDs, quizzes UUIDs, folder_type, created_at), plus count, limit and offset.
-        Optional limit (1-100, default 50) and offset (>= 0, default 0) control pagination.
-        Returns an empty list if the user has no folders.
-        """
-
-        _require_scope(self.request, "quizzes:read")
-
+    def _validate_pagination(self, limit, offset) -> dict | None:
         if type(limit) is not int or limit < 1 or limit > self._MAX_PAGINATION_LIMIT:
             return {"error": f"limit must be an integer between 1 and {self._MAX_PAGINATION_LIMIT}"}
         if type(offset) is not int or offset < 0:
             return {"error": "offset must be a non-negative integer"}
+        return None
+
+    @tool_annotations(title="List user folders", read_only=True, destructive=False, idempotent=True)
+    def list_folders(self, limit: int = 50, offset: int = 0) -> dict:
+        """List folders owned by the current user with hierarchy metadata
+        Returns paginated folders, total, limit and offset
+        Returns an empty list if the user has no folders
+        """
+        _require_scope(self.request, "quizzes:read")
+
+        if (error := self._validate_pagination(limit, offset)) is not None:
+            return error
 
         qs = owned_folders_queryset(self.request.user)
         total_folder_count = qs.count()
@@ -646,6 +649,36 @@ class FolderTools(AnnotatedMCPToolset):
         return {
             "folders": folders,
             "total": total_folder_count,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @tool_annotations(title="Get folder quizzes", read_only=True, destructive=False, idempotent=True)
+    def get_folder_quizzes(self, folder_id: str, limit: int = 50, offset: int = 0) -> dict:
+        """List quizzes inside a folder accessible to the current user
+        Returns folder_id, paginated quizzes, total, limit and offset
+        Returns an empty list when the folder has no quizzes, or an
+        error if the folder does not exist or access is denied.
+        """
+        _require_scope(self.request, "quizzes:read")
+
+        if (error := self._validate_pagination(limit, offset)) is not None:
+            return error
+
+        try:
+            folder = get_readable_folder(self.request.user, folder_id)
+        except QuizOperationError as exc:
+            return _operation_error(exc)
+
+        qs = folder_quizzes_queryset(folder)
+        total_quiz_count = qs.count()
+        qs = qs[offset : offset + limit]
+        quizzes = [_quiz_meta_data(quiz, self.request) for quiz in qs]
+
+        return {
+            "folder_id": str(folder.id),
+            "quizzes": quizzes,
+            "total": total_quiz_count,
             "limit": limit,
             "offset": offset,
         }
