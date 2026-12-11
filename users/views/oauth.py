@@ -1,12 +1,18 @@
 import logging
 import os
 from asyncio import CancelledError, sleep
+from datetime import timedelta
+from urllib.parse import urlparse
 
 import dotenv
 from adrf.views import APIView as AsyncAPIView
+from asgiref.sync import sync_to_async
 from django.contrib import messages
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import transaction
 from django.http import HttpResponseForbidden
 from django.shortcuts import redirect, resolve_url
+from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework.permissions import AllowAny
@@ -14,8 +20,13 @@ from rest_framework.views import APIView
 from usos_api import USOSAPIException, USOSClient
 from usos_api.models import StaffStatus, StudentStatus
 
+from legal.models import record_signup_acceptance
 from testownik_core.settings import oauth
+from uploads.image_sources import download_image_source
+from uploads.utils import validate_image_source_url
 from users.models import AccountType, StudyGroup, Term, User
+from users.tasks import sync_user_photo_task
+from users.usos_studies import sync_user_studies
 
 from .auth_helpers import (
     ahandle_oauth_login_result,
@@ -28,6 +39,7 @@ from .auth_helpers import (
 from .utils import (
     add_query_params,
     build_oauth_callback_url,
+    get_safe_redirect_url,
 )
 
 dotenv.load_dotenv()
@@ -154,7 +166,14 @@ class UsosLoginView(AsyncAPIView):
         if error_response is not None:
             return error_response
 
-        callback_url = build_oauth_callback_url(request, "/api/authorize/usos/", build_callback_params(params))
+        # USOS answers "Invalid signature" to any percent-encoded character in `oauth_callback`, so a
+        # redirect with its own query string (an OAuth authorize URL) cannot travel in it. The redirect
+        # waits in the session next to the request token secret instead.
+        callback_params = build_callback_params(params)
+        callback_params.pop("redirect", None)
+        if request.GET.get("retry") == "1":
+            callback_params["retry"] = "1"
+        callback_url = build_oauth_callback_url(request, "/api/authorize/usos/", callback_params)
 
         usos_key = os.getenv("USOS_CONSUMER_KEY")
         usos_secret = os.getenv("USOS_CONSUMER_SECRET")
@@ -184,6 +203,8 @@ class UsosLoginView(AsyncAPIView):
                     authorization_url = await client.get_authorization_url(callback_url, params.confirm_user)
                     request_token, request_token_secret = client.connection.auth_manager.get_request_token()
                     await request.session.aset(f"request_token_{request_token}", request_token_secret)
+                    if params.redirect_url:
+                        await request.session.aset(_usos_redirect_session_key(request_token), params.redirect_url)
                     request.session.modified = True
 
                 return redirect(authorization_url)
@@ -273,16 +294,21 @@ class SolvroAuthorizeView(APIView):
             messages.error(request, "Brak adresu email w profilu użytkownika.")
             return redirect(redirect_url)
 
-        user, _ = User.objects.update_or_create(
-            email=profile["email"],
-            defaults={
-                "photo_url": f"https://api.dicebear.com/9.x/adventurer/svg?seed={profile['email']}",
-            },
-            create_defaults={
-                "account_type": AccountType.EMAIL,
-                "photo_url": f"https://api.dicebear.com/9.x/adventurer/svg?seed={profile['email']}",
-            },
-        )
+        user, created = User.objects.get_or_create(email=profile["email"], defaults={"account_type": AccountType.EMAIL})
+        if created:
+            record_signup_acceptance(user)
+
+        # The source URL is what the login token shows until the worker stores the photo.
+        # Seeded with the user ID so the email never reaches DiceBear.
+        dicebear_url = f"https://api.dicebear.com/9.x/adventurer/png?seed={user.id}"
+        if user.photo_url != dicebear_url:
+            user.photo_url = dicebear_url
+            user.save(update_fields=["photo_url"])
+
+        # Defer the avatar fetch (outbound DiceBear request + image processing + DB writes)
+        # off the request thread so login latency isn't coupled to a third-party call.
+        # on_commit guarantees the worker reads a committed user row.
+        enqueue_user_photo(user.id, dicebear_url)
 
         return handle_oauth_login_result(request, user, jwt=jwt, redirect_url=redirect_url, guest_id=guest_id)
 
@@ -339,7 +365,14 @@ class UsosAuthorizeView(AsyncAPIView):
         tags=["Authentication"],
     )
     async def get(self, request):
-        redirect_url = resolve_callback_redirect_url(request)
+        stored_redirect_url = await request.session.apop(
+            _usos_redirect_session_key(request.GET.get("oauth_token")), None
+        )
+        if stored_redirect_url:
+            redirect_url = get_safe_redirect_url(stored_redirect_url, request, default=resolve_url("index"))
+        else:
+            # Callbacks started before the redirect moved to the session still carry it in the query.
+            redirect_url = resolve_callback_redirect_url(request)
         jwt = request.GET.get("jwt", "false") == "true"
         guest_id = request.GET.get("guest_id", "")
 
@@ -403,7 +436,14 @@ class UsosAuthorizeView(AsyncAPIView):
                     return redirect(add_query_params(redirect_url, {"error": "not_student"}))
                 return redirect("index")
 
+            if created:
+                await sync_to_async(record_signup_acceptance)(user)
+
         return await ahandle_oauth_login_result(request, user, jwt=jwt, redirect_url=redirect_url, guest_id=guest_id)
+
+
+def _usos_redirect_session_key(request_token) -> str:
+    return f"usos_redirect_{request_token}"
 
 
 def _usos_retry_or_error(request, redirect_url: str, jwt: bool, *, error: str):
@@ -413,9 +453,11 @@ def _usos_retry_or_error(request, redirect_url: str, jwt: bool, *, error: str):
     """
     if request.GET.get("retry") != "1":
         login_url = request.build_absolute_uri("/api/login/usos/")
-        params = request.GET.copy()
-        params["retry"] = "1"
-        return redirect(add_query_params(login_url, dict(params)))
+        params = {"jwt": str(jwt).lower(), "redirect": redirect_url, "retry": "1"}
+        guest_id = request.GET.get("guest_id")
+        if guest_id:
+            params["guest_id"] = guest_id
+        return redirect(add_query_params(login_url, params))
 
     if jwt:
         return redirect(add_query_params(redirect_url, {"error": error}))
@@ -446,6 +488,11 @@ async def _sync_usos_user(client, access_token, access_token_secret):
         logger.error("Failed to get user data from USOS: %s", str(e), exc_info=True)
         raise
 
+    photo_url = user_data.photo_urls.get(
+        "original",
+        user_data.photo_urls.get("200x200", next(iter(user_data.photo_urls.values()), None)),
+    )
+
     defaults = {
         "first_name": user_data.first_name,
         "last_name": user_data.last_name,
@@ -454,10 +501,8 @@ async def _sync_usos_user(client, access_token, access_token_secret):
         "sex": user_data.sex.value,
         "student_status": user_data.student_status.value,
         "staff_status": user_data.staff_status.value,
-        "photo_url": user_data.photo_urls.get(
-            "original",
-            user_data.photo_urls.get("200x200", next(iter(user_data.photo_urls.values()), None)),
-        ),
+        # Shown (and put in the login token) until the worker stores the photo.
+        "photo_url": photo_url,
     }
 
     if user_data.staff_status.value >= StaffStatus.NON_ACADEMIC_STAFF.value:
@@ -474,6 +519,13 @@ async def _sync_usos_user(client, access_token, access_token_secret):
     if created:
         user_obj.set_unusable_password()
         await user_obj.asave()
+
+    if photo_url:
+        await sync_to_async(enqueue_user_photo)(user_obj.id, photo_url)
+    elif user_obj.photo_image_id:
+        # USOS removed the photo, so drop the cached copy too; cleanup_orphans deletes the file.
+        user_obj.photo_image = None
+        await user_obj.asave(update_fields=["photo_image"])
 
     user_groups = await client.group_service.get_groups_for_participant(
         fields=[
@@ -508,4 +560,96 @@ async def _sync_usos_user(client, access_token, access_token_secret):
         )
         await user_obj.study_groups.aadd(group_obj)
 
+    await sync_user_studies(client, user_obj)
+
     return user_obj, created
+
+
+MAX_PHOTO_FILE_SIZE = 10 * 1024 * 1024
+PHOTO_REFRESH_INTERVAL = timedelta(hours=24)
+
+
+def _has_fresh_photo(user_id) -> bool:
+    return User.objects.filter(
+        pk=user_id, photo_image__uploaded_at__gte=timezone.now() - PHOTO_REFRESH_INTERVAL
+    ).exists()
+
+
+def enqueue_user_photo(user_id, url):
+    """Persist photo work after commit without making authentication depend on the queue."""
+
+    def enqueue():
+        try:
+            # Skip queuing (and a task-result row) on every login while the stored copy is fresh.
+            if _has_fresh_photo(user_id):
+                return
+            sync_user_photo_task.enqueue(str(user_id), url)
+        except Exception:
+            logger.warning("Failed to enqueue profile photo for user %s", user_id)
+
+    transaction.on_commit(enqueue)
+
+
+def _process_and_save_photo_file(user, url, raw_content: bytes, content_type: str) -> None:
+    """Process raw image bytes through AVIF pipeline and save as UploadedImage. Sync (PIL + ORM)."""
+    from uploads.models import UploadedImage
+    from uploads.utils import process_uploaded_image
+
+    file_name = urlparse(url).path.rsplit("/", 1)[-1] or "photo.jpg"
+    if not file_name.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif")):
+        hostname = urlparse(url).hostname
+        if hostname == "api.dicebear.com":
+            file_name = "dicebear.png"
+        else:
+            file_name += ".jpg"
+
+    uploaded_file = SimpleUploadedFile(
+        name=file_name,
+        content=raw_content,
+        content_type=content_type,
+    )
+    processed_file, width, height, out_content_type = process_uploaded_image(uploaded_file)
+
+    img = UploadedImage.objects.create(
+        image=processed_file,
+        original_filename=file_name,
+        content_type=out_content_type,
+        file_size=processed_file.size,
+        width=width,
+        height=height,
+        uploaded_by_id=user.id,
+    )
+    # A newer login may have changed or removed the provider photo while this task ran.
+    if not User.objects.filter(pk=user.pk, photo_url=url).update(photo_image=img):
+        img.delete()
+        return
+    user.photo_image = img
+
+
+def _sync_download_photo(url: str, max_size: int) -> tuple[bytes, str]:
+    """Download through the shared DNS-pinned, size-limited transport."""
+    return download_image_source(url, max_size=max_size, timeout=5)
+
+
+def _sync_process_and_save_photo(user, url):
+    """Download and save in the image worker; failures remain visible in task results."""
+    try:
+        validate_image_source_url(url)
+
+        # Skip stale tasks queued before a later login changed or removed the provider photo.
+        if user.photo_url != url:
+            return
+        # Re-check in the worker: several logins may have queued before the first finished.
+        if _has_fresh_photo(user.id):
+            return
+
+        raw_content, content_type = _sync_download_photo(url, MAX_PHOTO_FILE_SIZE)
+        _process_and_save_photo_file(user, url, raw_content, content_type)
+    except Exception as e:
+        logger.warning(
+            "Failed to download and process photo for user %s: %s",
+            user.id,
+            type(e).__name__,
+        )
+        # Do not persist request exception text (which may contain the email seed).
+        raise RuntimeError("Profile photo synchronization failed") from None

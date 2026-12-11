@@ -57,6 +57,15 @@ if ALLOW_PREVIEW_ENVIRONMENTS:
 CSRF_TRUSTED_ORIGINS = os.getenv("CSRF_TRUSTED_ORIGINS", "http://localhost:3000").split(",")
 
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+BACKEND_URL = os.environ.get("BACKEND_URL", "http://localhost:8000").rstrip("/")
+ALLOWED_IMAGE_SOURCE_HOSTS = [
+    h.strip()
+    for h in os.environ.get(
+        "ALLOWED_IMAGE_SOURCE_HOSTS",
+        "api.dicebear.com,apps.usos.pwr.edu.pl",
+    ).split(",")
+    if h.strip()
+]
 
 # Internal API key for server-to-server authentication (e.g., Next.js server-side)
 INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY")
@@ -83,15 +92,19 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    "django_tasks_db",
     "users.apps.UsersConfig",
     "grades.apps.GradesConfig",
     "quizzes.apps.QuizzesConfig",
     "wrapped.apps.WrappedConfig",
     "maintenance.apps.MaintenanceConfig",
+    "notifications.apps.NotificationsConfig",
     "testownik_core.apps.TestownikCoreConfig",
     "oauth_integrations.apps.OAuthIntegrationsConfig",
     "uploads.apps.UploadsConfig",
-    "ai_usage.apps.AIUsageConfig",
+    "blog.apps.BlogConfig",
+    "legal.apps.LegalConfig",
+    "ai.apps.AIConfig",
     "constance",
     "constance.backends.database",
     "rest_framework",
@@ -318,7 +331,19 @@ EMAIL_TIMEOUT = 10
 
 SPECTACULAR_SETTINGS = spectacular.SPECTACULAR_SETTINGS
 
-TASKS = {"default": {"BACKEND": "django.tasks.backends.immediate.ImmediateBackend"}}
+# Durable background work (one queue per kind of task) is consumed by
+# `manage.py db_worker --backend background --queue-name '*'`.
+# In development it runs inline by default, so no separate worker is needed.
+# Keep the existing email task behavior on the default backend.
+TASKS = {
+    "default": {
+        "BACKEND": "django.tasks.backends.immediate.ImmediateBackend",
+    },
+    "background": {
+        "BACKEND": ("django.tasks.backends.immediate.ImmediateBackend" if DEBUG else "django_tasks_db.DatabaseBackend"),
+        "QUEUES": ["images"],
+    },
+}
 
 TRASH_TTL_DAYS = 30
 
@@ -341,8 +366,11 @@ OAUTH2_PROVIDER = {
     "REFRESH_TOKEN_EXPIRE_SECONDS": 2592000,
     "ROTATE_REFRESH_TOKEN": True,
     "PKCE_REQUIRED": True,
+    "COMPLIANT_BCP_RFC9700_IMPLICIT_GRANT": True,
     "ALLOWED_REDIRECT_URI_SCHEMES": ["https", "http"],
-    "OAUTH2_VALIDATOR_CLASS": "oauth_integrations.oauth_cimd.CIMDOAuth2Validator",
+    "ALLOW_LOCALHOST_LOOPBACK": True,
+    "CIMD_ENABLED": True,
+    "CIMD_METADATA_FETCHER": "oauth_integrations.cimd_metadata_fetcher.PersistingCIMDMetadataFetcher",
 }
 
 # MCP Server (django-mcp-server)
