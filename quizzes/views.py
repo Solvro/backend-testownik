@@ -1005,8 +1005,10 @@ class QuizViewSet(viewsets.ModelViewSet):
             # the first version, so the history is never empty.
             with transaction.atomic():
                 ensure_baseline(Quiz.objects.select_for_update().get(pk=quiz.pk))
-        versions = quiz.versions.select_related("author", "author__photo_image", "author__custom_photo_image").defer(
-            "snapshot"
+        versions = (
+            quiz.versions.select_related("author", "author__photo_image", "author__custom_photo_image")
+            .prefetch_related(active_grants_prefetch("author"))
+            .defer("snapshot")
         )
         return Response(QuizVersionSerializer(versions, many=True, context={"request": request}).data)
 
@@ -1451,7 +1453,7 @@ class LibraryView(APIView):
                 "folder__owner__photo_image",
                 "folder__owner__custom_photo_image",
             )
-            .prefetch_related(active_grants_prefetch("creator"))
+            .prefetch_related(active_grants_prefetch("folder__owner"))
             .distinct()
             .order_by("-created_at")
         )
