@@ -173,13 +173,17 @@ class UserPhotoUploadEndpointTests(APITestCase):
     def test_upload_without_photo_returns_400(self):
         response = self.client.post(self.url, {}, format="multipart")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("error", response.data)
+        self.assertEqual(response.data["type"], "validation_error")
+        self.assertEqual(response.data["errors"][0]["code"], "invalid")
+        self.assertEqual(response.data["errors"][0]["detail"], "No photo provided")
 
     def test_upload_non_image_file_returns_400(self):
         bogus = SimpleUploadedFile("test.txt", b"not an image", content_type="text/plain")
         response = self.client.post(self.url, {"photo": bogus}, format="multipart")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("error", response.data)
+        self.assertEqual(response.data["type"], "validation_error")
+        self.assertEqual(response.data["errors"][0]["code"], "invalid")
+        self.assertIn("Invalid image file", response.data["errors"][0]["detail"])
 
     def test_upload_truncated_image_returns_400(self):
         truncated = _create_test_image_file().read()[:-2]

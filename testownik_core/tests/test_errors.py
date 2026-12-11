@@ -89,6 +89,12 @@ class StandardizedErrorsTests(APITestCase):
 
     @override_config(WRAPPED_ENABLED=False)
     def test_wrapped_not_found_returns_standardized_envelope(self):
+        user = get_user_model().objects.create_user(
+            email="wrapped-errors@example.com",
+            is_staff=True,
+        )
+        self.client.force_authenticate(user=user)
+
         response = self.client.get("/api/wrapped/global/")
 
         self.assertEqual(response.status_code, 404)

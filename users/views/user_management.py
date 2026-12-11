@@ -182,16 +182,14 @@ class UserPhotoView(APIView):
         if request.user.account_type == AccountType.GUEST:
             raise PermissionDenied("Guest users cannot update their profile.")
         if "photo" not in request.FILES:
-            return Response({"error": "No photo provided"}, status=400)
+            raise ValidationError("No photo provided")
 
         try:
             processed_file, width, height, content_type = process_uploaded_image(request.FILES["photo"])
         except Exception:
             # Truncated images pass verify() and only fail while decoding (OSError etc.).
             logger.warning("Photo upload failed for user %s", request.user.id, exc_info=True)
-            return Response(
-                {"error": "Invalid image file. Accepted formats: JPEG, PNG, GIF, WEBP, AVIF (max 10MB)."}, status=400
-            )
+            raise ValidationError("Invalid image file. Accepted formats: JPEG, PNG, GIF, WEBP, AVIF (max 10MB).")
 
         img = UploadedImage.objects.create(
             image=processed_file,

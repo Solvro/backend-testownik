@@ -14,7 +14,7 @@ from oauth2_provider.oauth2_validators import is_valid_resource_uri
 from oauth2_provider.scopes import get_scopes_backend
 from oauth2_provider.views.mixins import OAuthLibMixin
 from rest_framework import mixins, viewsets
-from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -112,7 +112,7 @@ class AuthorizationRequestAPIView(OAuthLibMixin, APIView):
         if request.user.account_type != AccountType.GUEST:
             return None
         logger.info("Guest user tried to authorize an OAuth client: user_id=%s", request.user.pk)
-        return Response({"error": GUEST_NOT_ALLOWED_MESSAGE, "code": GUEST_NOT_ALLOWED_CODE}, status=403)
+        raise PermissionDenied(detail=GUEST_NOT_ALLOWED_MESSAGE, code=GUEST_NOT_ALLOWED_CODE)
 
     def _request_with_authorization_params(self, request, params):
         raw_request = request._request

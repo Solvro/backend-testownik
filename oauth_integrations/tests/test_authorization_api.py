@@ -55,7 +55,8 @@ class OAuthAuthorizationAPITests(APITestCase):
         response = self.client.get(reverse("oauth_authorize_request"), self.authorization_params)
 
         self.assertEqual(response.status_code, 403)
-        self.assertEqual(response.data["code"], "guest_not_allowed")
+        self.assertEqual(response.data["type"], "client_error")
+        self.assertEqual(response.data["errors"][0]["code"], "guest_not_allowed")
 
     def test_guest_cannot_approve_authorization_request(self):
         guest = User.objects.create_guest_user()
@@ -72,7 +73,9 @@ class OAuthAuthorizationAPITests(APITestCase):
         )
 
         self.assertEqual(response.status_code, 403)
-        self.assertEqual(response.data["code"], "guest_not_allowed")
+        self.assertEqual(response.data["type"], "client_error")
+        self.assertEqual(response.data["errors"][0]["code"], "guest_not_allowed")
+
         self.assertFalse(Grant.objects.filter(user=guest).exists())
 
     def test_authorization_request_returns_consent_details(self):
