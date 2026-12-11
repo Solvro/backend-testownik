@@ -39,7 +39,7 @@ def add_calendar_months(dt: datetime, months: int) -> datetime:
     target_month = total_months % 12 + 1
     target_day = min(local_dt.day, calendar.monthrange(target_year, target_month)[1])
 
-    target_local = local_dt.replace(year=target_year, month=target_month, day=target_day)
+    target_local = local_dt.replace(year=target_year, month=target_month, day=target_day, fold=0)
     return target_local.astimezone(UTC)
 
 
