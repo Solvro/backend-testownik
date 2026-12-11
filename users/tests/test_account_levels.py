@@ -1,8 +1,9 @@
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from django.core.exceptions import ValidationError
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from users.account_levels import add_calendar_months, get_account_level_state, grant_account_level
@@ -172,6 +173,17 @@ class AccountLevelStateTests(TestCase):
         with self.assertRaises(ValidationError):
             get_account_level_state(self.user, at=datetime(2026, 1, 1))
 
+    def test_cached_state_expires_when_a_future_grant_starts(self):
+        starts_at = self.now + timedelta(days=1)
+        self._grant(AccountLevel.GOLD, starts_at=starts_at, expires_at=starts_at + timedelta(days=1))
+
+        with patch("users.account_levels.timezone.now", side_effect=[self.now, starts_at]):
+            before_start = get_account_level_state(self.user)
+            at_start = get_account_level_state(self.user)
+
+        self.assertEqual(before_start.effective_level, AccountLevel.BASIC)
+        self.assertEqual(at_start.effective_level, AccountLevel.GOLD)
+
 
 class AccountLevelGrantServiceTests(TestCase):
     def setUp(self):
@@ -185,6 +197,14 @@ class AccountLevelGrantServiceTests(TestCase):
         self.assertEqual(
             expiry.astimezone(ZoneInfo("Europe/Warsaw")), datetime(2026, 2, 28, 12, tzinfo=ZoneInfo("Europe/Warsaw"))
         )
+
+    @override_settings(TIME_ZONE="Europe/Warsaw")
+    def test_add_calendar_months_resets_fold_across_dst_transitions(self):
+        starts_at = datetime(2026, 10, 25, 1, 30, tzinfo=UTC)
+
+        expires_at = add_calendar_months(starts_at, 29)
+
+        self.assertEqual(expires_at, datetime(2029, 3, 25, 1, 30, tzinfo=UTC))
 
     def test_grant_for_month_uses_supplied_start(self):
         start = datetime(2026, 1, 31, 11, tzinfo=UTC)

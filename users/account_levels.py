@@ -64,13 +64,11 @@ def get_account_level_state(user: User, *, at: datetime | None = None) -> Accoun
         return AccountLevelState(permanent_level, permanent_level, None, None)
 
     if use_cache:
-        cached = getattr(user, "_account_level_state_cache", None)
-        if (
-            cached is not None
-            and cached.permanent_level == permanent_level
-            and (cached.expires_at is None or at < cached.expires_at)
-        ):
-            return cached
+        cached_entry = getattr(user, "_account_level_state_cache", None)
+        if cached_entry is not None:
+            cached_state, valid_until = cached_entry
+            if cached_state.permanent_level == permanent_level and (valid_until is None or at < valid_until):
+                return cached_state
 
     grants = list(user.account_level_grants.filter(Q(expires_at__isnull=True) | Q(expires_at__gt=at)))
     effective_level = _highest_level_at(permanent_level, grants, at)
@@ -84,7 +82,10 @@ def get_account_level_state(user: User, *, at: datetime | None = None) -> Accoun
             break
 
     if use_cache:
-        user._account_level_state_cache = state
+        future_starts = [grant.starts_at for grant in grants if grant.starts_at > at]
+        next_changes = [moment for moment in (state.expires_at, *future_starts) if moment is not None]
+        valid_until = min(next_changes) if next_changes else None
+        user._account_level_state_cache = (state, valid_until)
     return state
 
 
