@@ -311,6 +311,8 @@ class AccountLevelGrantCreateSerializer(serializers.Serializer):
     duration_months = serializers.IntegerField(
         required=False,
         allow_null=True,
+        min_value=1,
+        max_value=MAX_DURATION_MONTHS,
         help_text=(
             "Duration in calendar months in the configured time zone; dates at the end of a month are "
             f"clamped to the last day of the target month (1-{MAX_DURATION_MONTHS} months)."
@@ -319,6 +321,8 @@ class AccountLevelGrantCreateSerializer(serializers.Serializer):
     duration_days = serializers.IntegerField(
         required=False,
         allow_null=True,
+        min_value=1,
+        max_value=MAX_DURATION_DAYS,
         help_text=f"Duration in 24-hour days from the grant start (1-{MAX_DURATION_DAYS} days).",
     )
     expires_at = TimezoneAwareDateTimeField(
@@ -334,3 +338,16 @@ class AccountLevelGrantCreateSerializer(serializers.Serializer):
         allow_null=True,
         help_text="Optional client-generated reference for idempotent grant creation retries.",
     )
+
+    def validate(self, attrs):
+        expiry_modes = (
+            attrs.get("indefinite", False),
+            attrs.get("duration_months") is not None,
+            attrs.get("duration_days") is not None,
+            attrs.get("expires_at") is not None,
+        )
+        if sum(expiry_modes) != 1:
+            raise serializers.ValidationError(
+                "Specify exactly one expiry mode: indefinite, duration_months, duration_days, or expires_at."
+            )
+        return attrs

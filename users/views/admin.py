@@ -112,7 +112,8 @@ class UserAccountLevelGrantViewSet(mixins.ListModelMixin, mixins.CreateModelMixi
                 source_ref=serializer.validated_data.get("source_ref"),
             )
         except DjangoValidationError as exc:
-            raise DRFValidationError(getattr(exc, "message_dict", exc.messages)) from exc
+            detail = exc.message_dict if hasattr(exc, "message_dict") else {"non_field_errors": exc.messages}
+            raise DRFValidationError(detail) from exc
         return Response(AccountLevelGrantSerializer(grant).data, status=201)
 
 

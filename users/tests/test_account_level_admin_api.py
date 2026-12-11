@@ -95,7 +95,14 @@ class AccountLevelGrantApiTests(APITestCase):
         self.assertEqual(response.status_code, 400)
         self.assertFalse(AccountLevelGrant.objects.exists())
 
-    def test_out_of_range_duration_is_rejected_by_grant_service(self):
+    def test_missing_expiry_mode_returns_object_validation_error(self):
+        response = self.client.post(self.list_url, {"level": AccountLevel.SILVER}, format="json")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("non_field_errors", response.data)
+        self.assertFalse(AccountLevelGrant.objects.exists())
+
+    def test_out_of_range_duration_is_rejected_by_serializer(self):
         response = self.client.post(
             self.list_url,
             {"level": AccountLevel.SILVER, "duration_days": 0},
@@ -104,6 +111,19 @@ class AccountLevelGrantApiTests(APITestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertIn("duration_days", response.data)
+        self.assertFalse(AccountLevelGrant.objects.exists())
+
+    def test_duration_above_maximum_is_rejected_by_serializer(self):
+        for field, value in (("duration_months", 121), ("duration_days", 3651)):
+            with self.subTest(field=field):
+                response = self.client.post(
+                    self.list_url,
+                    {"level": AccountLevel.SILVER, field: value},
+                    format="json",
+                )
+
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(field, response.data)
         self.assertFalse(AccountLevelGrant.objects.exists())
 
     def test_detail_is_scoped_to_user(self):
