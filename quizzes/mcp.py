@@ -8,6 +8,7 @@ from quizzes.models import (
     Question,
     QuestionType,
     Quiz,
+    QuizSession,
     QuizVersionSource,
 )
 from quizzes.serializers import (
@@ -16,6 +17,8 @@ from quizzes.serializers import (
     QuestionSerializer,
     QuizMetaDataSerializer,
     QuizSerializer,
+    QuizSessionSerializer,
+    QuizStatsSerializer,
 )
 from quizzes.services.history import record_created, track_quiz_change
 from quizzes.services.operations import (
@@ -36,6 +39,7 @@ from quizzes.services.operations import (
     searchable_quizzes_queryset,
 )
 from quizzes.services.question_validation import validate_question, validate_unique_ids
+from quizzes.services.stats import get_quiz_stats
 from testownik_core.mcp_auth import require_scope as _require_scope
 from testownik_core.mcp_tools import AnnotatedMCPToolset, tool_annotations
 
@@ -618,6 +622,70 @@ class StudyTools(AnnotatedMCPToolset):
             "wrong_count": result.session.wrong_count,
             "next_question_id": str(result.session.current_question_id) if result.session.current_question_id else None,
         }
+
+    @tool_annotations(title="Get quiz progress", read_only=True, destructive=False, idempotent=True)
+    def get_quiz_progress(self, quiz_id: str) -> dict:
+        """Get the current user's study progress and session history for a quiz.
+
+        Does not create or reset a study session.
+        Returns quiz_id, quiz_title, total_questions, has_active_session, active_session or null if none,
+        summary counts (correct_count, wrong_count, study_time_seconds), and up to 20 recent sessions.
+        Users with no study history receive zeroed counts and empty session lists.
+        """
+        _require_scope(self.request, "study:read")
+        try:
+            quiz = get_readable_quiz(self.request.user, quiz_id)
+        except QuizOperationError as exc:
+            return _operation_error(exc)
+
+        sessions_qs = (
+            QuizSession.objects.filter(quiz=quiz, user=self.request.user)
+            .prefetch_related("answers")
+            .order_by("-started_at")
+        )
+        active_session = sessions_qs.filter(is_active=True).first()
+        recent_sessions = list(sessions_qs[:25])
+        return {
+            "quiz_id": str(quiz.id),
+            "quiz_title": quiz.title,
+            "total_questions": quiz.questions.count(),
+            "has_active_session": active_session is not None,
+            "active_session": dict(QuizSessionSerializer(active_session).data) if active_session else None,
+            "correct_count": active_session.correct_count if active_session else 0,
+            "wrong_count": active_session.wrong_count if active_session else 0,
+            "study_time_seconds": int(active_session.study_time.total_seconds()) if active_session else 0,
+            "sessions": [dict(s) for s in QuizSessionSerializer(recent_sessions, many=True).data],
+        }
+
+    @tool_annotations(title="Get quiz statistics", read_only=True, destructive=False, idempotent=True)
+    def get_quiz_statistics(self, quiz_id: str, scope="me", include_per_question: bool = False) -> dict:
+        """Get aggregated statistics for a readable quiz.
+
+        scope defaults to "me" (current user's sessions only). Passing "all"
+        aggregates across all users and is restricted to quiz editors.
+        Set include_per_question=True to include per-question breakdown.
+        Users with no study history receive zeroed counts without creating a session.
+        """
+        _require_scope(self.request, "study:read")
+        try:
+            quiz = get_readable_quiz(self.request.user, quiz_id)
+        except QuizOperationError as exc:
+            return _operation_error(exc)
+
+        if scope not in ("me", "all"):
+            return {"error": "Invalid scope. Allowed values are: me, all"}
+        if type(include_per_question) is not bool:
+            return {"error": "include_per_question must be a boolean"}
+
+        if scope == "all":
+            if not quiz.can_edit(self.request.user):
+                return {"error": "You do not have permission to view global statistics for this quiz."}
+            stats_user = None
+        else:
+            stats_user = self.request.user
+
+        stats_data = get_quiz_stats(quiz, stats_user, include_per_question=include_per_question)
+        return dict(QuizStatsSerializer(instance=stats_data).data)
 
 
 class FolderTools(AnnotatedMCPToolset):
