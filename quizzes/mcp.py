@@ -12,6 +12,7 @@ from quizzes.models import (
 )
 from quizzes.serializers import (
     BulkCreateQuestionsSerializer,
+    FolderSerializer,
     QuestionSerializer,
     QuizMetaDataSerializer,
     QuizSerializer,
@@ -25,6 +26,7 @@ from quizzes.services.operations import (
     get_or_choose_session_question,
     get_readable_quiz,
     get_readable_session,
+    owned_folders_queryset,
     owned_quizzes_queryset,
     record_quiz_answer,
     reset_readable_session,
@@ -612,4 +614,38 @@ class StudyTools(AnnotatedMCPToolset):
             "correct_count": result.session.correct_count,
             "wrong_count": result.session.wrong_count,
             "next_question_id": str(result.session.current_question_id) if result.session.current_question_id else None,
+        }
+
+
+class FolderTools(AnnotatedMCPToolset):
+    _MAX_PAGINATION_LIMIT = 100
+
+    @tool_annotations(title="List user folders", read_only=True, destructive=False, idempotent=True)
+    def list_folders(self, limit: int = 50, offset: int = 0) -> dict:
+        """List folders owned by the current user with hierarchy metadata.
+
+        Returns paginated folders (id as UUID, name, parent UUID or null,
+        subfolders UUIDs, quizzes UUIDs, folder_type, created_at), plus count, limit and offset.
+        Optional limit (1-100, default 50) and offset (>= 0, default 0) control pagination.
+        Returns an empty list if the user has no folders.
+        """
+
+        _require_scope(self.request, "quizzes:read")
+
+        if type(limit) is not int or limit < 1 or limit > self._MAX_PAGINATION_LIMIT:
+            return {"error": f"limit must be an integer between 1 and {self._MAX_PAGINATION_LIMIT}"}
+        if type(offset) is not int or offset < 0:
+            return {"error": "offset must be a non-negative integer"}
+
+        qs = owned_folders_queryset(self.request.user)
+        total_folder_count = qs.count()
+        qs = qs[offset : offset + limit]
+        serializer = FolderSerializer(instance=qs, many=True, context=_serializer_context(self.request))
+        folders = [dict(item) for item in serializer.data]
+
+        return {
+            "folders": folders,
+            "total": total_folder_count,
+            "limit": limit,
+            "offset": offset,
         }

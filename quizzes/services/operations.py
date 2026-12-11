@@ -9,6 +9,7 @@ from django.utils import timezone
 
 from quizzes.models import (
     AnswerRecord,
+    Folder,
     FolderType,
     Question,
     QuestionType,
@@ -44,6 +45,10 @@ class AnswerResult:
     question: Question
     was_correct: bool
     selected_answers: list
+
+
+def owned_folders_queryset(user):
+    return Folder.objects.filter(owner=user).prefetch_related("quizzes", "subfolders").order_by("-created_at")
 
 
 def owned_quizzes_queryset(user):
