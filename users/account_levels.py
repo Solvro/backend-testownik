@@ -54,6 +54,7 @@ def _highest_level_at(permanent_level: AccountLevel, grants: list[AccountLevelGr
 
 
 def get_account_level_state(user: User, *, at: datetime | None = None) -> AccountLevelState:
+    use_cache = at is None
     at = at if at is not None else timezone.now()
     if timezone.is_naive(at):
         raise ValidationError({"at": "at must include a timezone."})
@@ -62,16 +63,29 @@ def get_account_level_state(user: User, *, at: datetime | None = None) -> Accoun
     if user._state.adding:
         return AccountLevelState(permanent_level, permanent_level, None, None)
 
+    if use_cache:
+        cached = getattr(user, "_account_level_state_cache", None)
+        if (
+            cached is not None
+            and cached.permanent_level == permanent_level
+            and (cached.expires_at is None or at < cached.expires_at)
+        ):
+            return cached
+
     grants = list(user.account_level_grants.filter(Q(expires_at__isnull=True) | Q(expires_at__gt=at)))
     effective_level = _highest_level_at(permanent_level, grants, at)
     expiry_times = {grant.expires_at for grant in grants if grant.expires_at is not None}
 
+    state = AccountLevelState(effective_level, permanent_level, None, None)
     for expires_at in sorted(expiry_times):
         next_level = _highest_level_at(permanent_level, grants, expires_at)
         if LEVEL_ORDER[next_level] < LEVEL_ORDER[effective_level]:
-            return AccountLevelState(effective_level, permanent_level, expires_at, next_level)
+            state = AccountLevelState(effective_level, permanent_level, expires_at, next_level)
+            break
 
-    return AccountLevelState(effective_level, permanent_level, None, None)
+    if use_cache:
+        user._account_level_state_cache = state
+    return state
 
 
 def annotate_effective_account_level(
@@ -290,7 +304,7 @@ def grant_account_level(
 
     try:
         with transaction.atomic():
-            return AccountLevelGrant.objects.create(
+            grant = AccountLevelGrant.objects.create(
                 user=user,
                 level=grant_level,
                 source=grant_source,
@@ -305,3 +319,8 @@ def grant_account_level(
         if existing is not None:
             return existing
         raise
+
+    for attr in ("_account_level_state_cache", "_active_account_level_grants", "_effective_account_level"):
+        if hasattr(user, attr):
+            delattr(user, attr)
+    return grant

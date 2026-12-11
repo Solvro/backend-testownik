@@ -85,6 +85,7 @@ class AIUsageServicesTests(TestCase):
 
         grant.expires_at = timezone.now() - timedelta(seconds=1)
         grant.save(update_fields=["expires_at"])
+        self.user = User.objects.get(pk=self.user.pk)
 
         self.assertEqual(get_limits(self.user).credits_session, 100)
         self.assertNotIn(silver_model, available_models_for_user(self.user))
