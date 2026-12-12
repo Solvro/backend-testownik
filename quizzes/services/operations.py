@@ -9,6 +9,7 @@ from django.utils import timezone
 
 from quizzes.models import (
     AnswerRecord,
+    Folder,
     FolderType,
     Question,
     QuestionType,
@@ -302,3 +303,85 @@ def record_quiz_answer(
         was_correct=was_correct,
         selected_answers=list(recorded_answers),
     )
+
+
+def owned_folders_queryset(user):
+    return Folder.objects.filter(owner=user).prefetch_related("quizzes", "subfolders").order_by("-created_at")
+
+
+def folder_quizzes_queryset(folder):
+    return (
+        Quiz.objects.filter(folder=folder)
+        .select_related("creator")
+        .annotate(questions_count=Count("questions"))
+        .order_by("-created_at")
+    )
+
+
+def _folder_access_predicate(user):
+    return Q(owner=user) | Q(shares__user=user) | Q(shares__study_group__in=user.study_groups.all())
+
+
+def get_readable_folder(user, folder_id):
+    try:
+        folder = Folder.objects.get(pk=folder_id)
+    except (Folder.DoesNotExist, ValueError, TypeError, DjangoValidationError) as exc:
+        raise QuizOperationError("Folder not found", status_code=404) from exc
+
+    if folder.folder_type == FolderType.TRASH and folder.owner_id != user.id:
+        raise QuizOperationError("You do not have permission to access this folder", status_code=403)
+
+    accessible_folder_ids = set(Folder.objects.filter(_folder_access_predicate(user)).values_list("id", flat=True))
+
+    if folder.id in accessible_folder_ids:
+        return folder
+
+    current_parent_id = folder.parent_id
+    while current_parent_id is not None:
+        if current_parent_id in accessible_folder_ids:
+            return folder
+        parent_folder = Folder.objects.filter(pk=current_parent_id).first()
+        if not parent_folder:
+            break
+        current_parent_id = parent_folder.parent_id
+
+    raise QuizOperationError("You do not have permission to access this folder", status_code=403)
+
+
+def move_quiz_to_folder(user, quiz_id, folder_id) -> tuple[Quiz, Folder]:
+    try:
+        quiz = Quiz.objects.get(pk=quiz_id)
+    except (Quiz.DoesNotExist, ValueError, TypeError, DjangoValidationError) as exc:
+        raise QuizOperationError("Quiz not found", status_code=404) from exc
+
+    if quiz.creator_id != user.id:
+        raise QuizOperationError("You do not have permission to move this quiz", status_code=403)
+
+    try:
+        destination_folder = Folder.objects.get(pk=folder_id)
+    except (Folder.DoesNotExist, ValueError, TypeError, DjangoValidationError) as exc:
+        raise QuizOperationError("Folder not found", status_code=404) from exc
+
+    if destination_folder.owner_id != user.id:
+        raise QuizOperationError("You do not have permission to access this folder", status_code=403)
+
+    if quiz.folder_id == destination_folder.id:
+        return (quiz, destination_folder)
+    else:
+        quiz.folder = destination_folder
+
+        match quiz.folder.folder_type:
+            case FolderType.ARCHIVE:
+                quiz.archived_at = timezone.now()
+                quiz.deleted_at = None
+            case FolderType.TRASH:
+                quiz.archived_at = None
+                quiz.deleted_at = timezone.now()
+            case FolderType.REGULAR:
+                quiz.archived_at = None
+                quiz.deleted_at = None
+            case _:
+                raise QuizOperationError(f"Invalid folder type: {quiz.folder.folder_type}", status_code=500)
+
+    quiz.save(update_fields=["folder", "archived_at", "deleted_at", "updated_at"])
+    return (quiz, destination_folder)
