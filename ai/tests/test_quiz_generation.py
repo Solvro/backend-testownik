@@ -31,7 +31,7 @@ from ai.quiz_generator.errors import QuizGenerationInputError, QuizGenerationUna
 from ai.quiz_generator.pdf_reading import extraction_result, read_pdf
 from ai.quiz_generator.quiz_schema import Answer, Question, Quiz
 from ai.quiz_generator.service import run_quiz_generation_job
-from users.models import AccountLevel, AccountType, User, UserSettings
+from users.models import AccountLevel, AccountLevelGrant, AccountLevelGrantSource, AccountType, User, UserSettings
 
 URL = "/api/ai/quiz-generation/"
 
@@ -68,6 +68,11 @@ def make_pdf(*pages: str | bytes) -> bytes:
         output.write(b"%010d 00000 n \n" % offset)
     output.write(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref))
     return output.getvalue()
+
+
+def grant_level(user, level):
+    AccountLevelGrant.objects.create(user=user, level=level, source=AccountLevelGrantSource.ADMIN)
+    user.refresh_from_db()  # Drops the level cached on the instance.
 
 
 def pdf_upload(content: bytes | None = None, name="notes.pdf"):
@@ -135,7 +140,6 @@ class QuizGenerationAPITests(APITestCase):
         self.user = User.objects.create_user(
             email="generator@example.com",
             account_type=AccountType.EMAIL,
-            account_level=AccountLevel.BASIC,
         )
         self.client.force_authenticate(self.user)
         self.openai = MagicMock()
@@ -186,9 +190,7 @@ class QuizGenerationAPITests(APITestCase):
         return AIUsageEvent.objects.filter(user=self.user)
 
     def set_level(self, level):
-        User.objects.filter(pk=self.user.pk).update(account_level=level)
-        self.user.refresh_from_db()
-        self.client.force_authenticate(self.user)
+        grant_level(self.user, level)
 
     def model_used(self):
         return self.create.call_args.kwargs["model"]
@@ -804,7 +806,7 @@ class QuizGenerationWorkerTests(TransactionTestCase):
     def test_database_queue_and_worker_run_the_job(self):
         from django_tasks_db.models import DBTaskResult
 
-        user = User.objects.create_user(email="queue@example.com", account_level=AccountLevel.BASIC)
+        user = User.objects.create_user(email="queue@example.com")
         openai = MagicMock()
         openai.__enter__.return_value = openai
         openai.chat.completions.create.return_value = completion(generated_quiz())
@@ -865,7 +867,8 @@ def claude_message(
 class QuizGenerationClaudeTests(APITestCase):
     def setUp(self):
         cache.clear()
-        self.user = User.objects.create_user(email="claude@example.com", account_level=AccountLevel.GOLD)
+        self.user = User.objects.create_user(email="claude@example.com")
+        grant_level(self.user, AccountLevel.GOLD)
         self.client.force_authenticate(self.user)
         self.claude = MagicMock()
         self.claude.__enter__.return_value = self.claude
@@ -972,9 +975,8 @@ class QuizGenerationClaudeTests(APITestCase):
 
     @override_settings(OPENAI_API_KEY="")
     def test_default_model_needs_its_provider_configured(self):
-        User.objects.filter(pk=self.user.pk).update(account_level=AccountLevel.BASIC)
+        self.user.account_level_grants.all().delete()
         self.user.refresh_from_db()
-        self.client.force_authenticate(self.user)
 
         response = self.client.post(URL, {"pdf_files": [pdf_upload()], "question_count": 1}, format="multipart")
 

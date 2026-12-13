@@ -21,6 +21,7 @@ from django.utils import timezone
 from ai.models import AIQuizGenerationJob, AIQuizGenerationSource, AIUsageScope
 from ai.serializers import QuotaDecisionSerializer
 from ai.services import AIUsageAccessDenied, available_models_for_user, check_quota, ensure_ai_access, record_usage
+from users.account_levels import get_effective_account_level
 from users.models import AccountLevel, AccountType, UserSettings
 
 from .chunking import chunk_by_tokens, count_tokens, plan_chunks, split_blocks
@@ -87,7 +88,7 @@ def resolve_requested_model(user, requested: str | None) -> str:
     preference; other accounts, and a saved preference that does not fit, fall back to
     QUIZ_GENERATION_MODEL.
     """
-    if user.account_level not in MODEL_CHOICE_LEVELS:
+    if get_effective_account_level(user) not in MODEL_CHOICE_LEVELS:
         return ""
     allowed = set(
         available_models_for_user(user).filter(provider__in=configured_providers()).values_list("model", flat=True)
