@@ -105,6 +105,12 @@ def not_guest_owned_q(prefix: str = "") -> Q:
     return ~Q(**{f"{prefix}folder__owner__account_type": AccountType.GUEST})
 
 
+def is_guest_owned(quiz: Quiz) -> bool:
+    """Per-object version of :func:`not_guest_owned_q`. Shared drive folders have no owner."""
+    owner = quiz.folder.owner
+    return owner is not None and owner.account_type == AccountType.GUEST
+
+
 def accessible_quizzes_q(user) -> Q:
     """
     Q object matching rows whose related ``quiz`` is readable by ``user``.
@@ -146,7 +152,7 @@ def user_has_quiz_read_access(user, quiz) -> bool:
     if quiz.folder.owner == user:
         return True
     # Guest quizzes are private to the guest whatever their visibility.
-    if quiz.folder.owner.account_type == AccountType.GUEST:
+    if is_guest_owned(quiz):
         return False
     if quiz.visibility >= 2 and (user.is_authenticated or quiz.allow_anonymous):
         return True

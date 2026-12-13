@@ -62,6 +62,7 @@ from quizzes.permissions import (
     IsRatingUserOrReadOnly,
     IsSharedQuizCreatorOrReadOnly,
     accessible_quizzes_q,
+    is_guest_owned,
     is_internal_api_request,
     not_guest_owned_q,
     quiz_is_deleted,
@@ -480,7 +481,7 @@ class QuizViewSet(viewsets.ModelViewSet):
 
         if has_internal_access:
             is_owner = user.is_authenticated and user.owns_quiz_via_folder(quiz)
-            if not is_owner and (quiz.visibility < 1 or quiz.folder.owner.account_type == AccountType.GUEST):
+            if not is_owner and (quiz.visibility < 1 or is_guest_owned(quiz)):
                 raise PermissionDenied("You do not have permission to access this quiz metadata.")
         elif not user_has_quiz_read_access(user, quiz):
             raise PermissionDenied("You do not have permission to access this quiz metadata.")

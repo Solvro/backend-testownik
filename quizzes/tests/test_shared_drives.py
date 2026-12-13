@@ -1,4 +1,5 @@
 from django.contrib.auth import get_user_model
+from django.test import override_settings
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -405,6 +406,20 @@ class SharedDriveQuizTests(APITestCase):
         url = reverse("quiz-detail", kwargs={"pk": public_quiz.id})
         response = self.client.get(url)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    @override_settings(INTERNAL_API_KEY="test-api-key")
+    def test_internal_metadata_works_for_drive_quiz(self):
+        quiz = make_quiz_in_drive(self.drive, self.admin, visibility=2)
+        response = self.client.get(
+            reverse("quiz-metadata", kwargs={"pk": quiz.id}), headers={"Api-Key": "test-api-key"}
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_create_quiz_with_malformed_folder_id_is_rejected(self):
+        self.client.force_authenticate(self.contributor)
+        data = {"title": "Bad folder", "questions": [], "folder_id": "not-a-uuid"}
+        response = self.client.post(reverse("quiz-list"), data, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_quiz_created_in_drive_subfolder(self):
         subfolder = Folder.objects.create(name="Sub", parent=self.drive, owner=None, shared_drive=self.drive)
