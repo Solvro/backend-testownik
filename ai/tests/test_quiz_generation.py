@@ -323,6 +323,14 @@ class QuizGenerationAPITests(APITestCase):
 
         self.assertEqual(job["error"]["message"], "The quiz could not be generated. Try again later.")
 
+    def test_a_failed_generation_can_be_retried(self):
+        self.create.side_effect = [APIConnectionError(request=MagicMock()), completion(generated_quiz())]
+
+        self.failed("generation_failed")
+        self.succeeded()
+
+        self.assertEqual(list(self.events().order_by("pk").values_list("error", flat=True)), ["APIConnectionError", ""])
+
     def test_a_job_runs_only_once(self):
         with patch("ai.quiz_generator.service._enqueue"):
             job_id = self.post().data["id"]
@@ -430,6 +438,13 @@ class QuizGenerationAPITests(APITestCase):
         self.succeeded(model="gpt-5.6-terra")
 
         self.assertEqual(self.model_used(), "gpt-5.6-luna")
+
+    @override_settings(QUIZ_GENERATION_MODEL="does-not-exist")
+    def test_unregistered_default_model_never_reaches_the_provider(self):
+        self.succeeded()
+
+        self.assertEqual(self.model_used(), "gpt-5.6-luna")
+        self.assertEqual(self.events().get().model_id, "gpt-5.6-luna")
 
     def test_gold_account_can_choose_the_model(self):
         self.set_level(AccountLevel.GOLD)
