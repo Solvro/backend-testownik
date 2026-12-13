@@ -2,6 +2,7 @@ from django.db import transaction
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.exceptions import InvalidToken
 from rest_framework_simplejwt.serializers import (
     TokenObtainPairSerializer,
@@ -48,13 +49,9 @@ class UserTokenObtainPairSerializer(TokenObtainPairSerializer):
         if email:
             user = User.objects.filter(email=email).first()
             if user and user.is_banned:
-                raise InvalidToken(
-                    {
-                        "code": "user_banned",
-                        "detail": "Your account has been banned.",
-                        "ban_reason": user.ban_reason or "No reason provided",
-                    }
-                )
+                if not user.check_password(attrs["password"]):
+                    raise AuthenticationFailed(self.error_messages["no_active_account"], code="no_active_account")
+                raise InvalidToken(user.ban_reason or "No reason provided", code="user_banned")
 
         return super().validate(attrs)
 
@@ -70,13 +67,7 @@ class UserTokenRefreshSerializer(TokenRefreshSerializer):
             try:
                 user = User.objects.select_related("photo_image", "custom_photo_image").get(pk=user_id)
                 if user.is_banned:
-                    raise InvalidToken(
-                        {
-                            "code": "user_banned",
-                            "detail": "Your account has been banned.",
-                            "ban_reason": user.ban_reason or "No reason provided",
-                        }
-                    )
+                    raise InvalidToken(user.ban_reason or "No reason provided", code="user_banned")
             except User.DoesNotExist:
                 pass
 
@@ -94,6 +85,15 @@ class UserTokenRefreshSerializer(TokenRefreshSerializer):
                 raise InvalidToken("User associated with this token no longer exists")
 
         return data
+
+
+class DeleteAccountSerializer(serializers.Serializer):
+    transfer_to_user_id = serializers.UUIDField(required=False)
+
+
+class LoginLinkSerializer(serializers.Serializer):
+    token = serializers.UUIDField()
+    guest_id = serializers.CharField(required=False, allow_blank=True)
 
 
 class CurrentUserDefault:

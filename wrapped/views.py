@@ -1,6 +1,8 @@
 from constance import config as constance_config
+from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import api_view, permission_classes
+from rest_framework.exceptions import NotFound
 from rest_framework.permissions import IsAdminUser
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -19,6 +21,7 @@ def _no_activity_payload(term, *, is_global: bool = False) -> dict:
 
 
 @extend_schema(
+    responses=OpenApiTypes.OBJECT,
     summary="Get Testownik Wrapped",
     description="Returns the current user's latest Wrapped report. Gated by the "
     "WRAPPED_ENABLED constance flag; returns the empty state when the user has no "
@@ -27,7 +30,7 @@ def _no_activity_payload(term, *, is_global: bool = False) -> dict:
 @api_view(["GET"])
 def get_wrapped(request: Request) -> Response:
     if not constance_config.WRAPPED_ENABLED:
-        return Response({"detail": "Wrapped is not available."}, status=404)
+        raise NotFound("Wrapped is not available.")
 
     report = (
         WrappedReport.objects.filter(user=request.user, is_global=False)
@@ -43,6 +46,7 @@ def get_wrapped(request: Request) -> Response:
 
 
 @extend_schema(
+    responses=OpenApiTypes.OBJECT,
     summary="Get global Testownik Wrapped",
     description="Platform-wide Wrapped for the latest term, for staff only: it can quote private quizzes.",
 )
@@ -50,7 +54,7 @@ def get_wrapped(request: Request) -> Response:
 @permission_classes([IsAdminUser])
 def get_wrapped_global(request: Request) -> Response:
     if not constance_config.WRAPPED_ENABLED:
-        return Response({"detail": "Wrapped is not available."}, status=404)
+        raise NotFound("Wrapped is not available.")
 
     report = (
         WrappedReport.objects.filter(is_global=True)

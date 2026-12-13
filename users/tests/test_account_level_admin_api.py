@@ -100,7 +100,7 @@ class AccountLevelGrantApiTests(APITestCase):
         response = self.client.post(self.list_url, {"level": AccountLevel.SILVER}, format="json")
 
         self.assertEqual(response.status_code, 400)
-        self.assertIn("non_field_errors", response.data)
+        self.assertEqual(response.data["errors"][0]["attr"], "non_field_errors")
         self.assertFalse(AccountLevelGrant.objects.exists())
 
     def test_out_of_range_duration_is_rejected_by_serializer(self):
@@ -111,7 +111,7 @@ class AccountLevelGrantApiTests(APITestCase):
         )
 
         self.assertEqual(response.status_code, 400)
-        self.assertIn("duration_days", response.data)
+        self.assertEqual(response.data["errors"][0]["attr"], "duration_days")
         self.assertFalse(AccountLevelGrant.objects.exists())
 
     def test_duration_above_maximum_is_rejected_by_serializer(self):
@@ -124,7 +124,7 @@ class AccountLevelGrantApiTests(APITestCase):
                 )
 
                 self.assertEqual(response.status_code, 400)
-                self.assertIn(field, response.data)
+                self.assertEqual(response.data["errors"][0]["attr"], field)
         self.assertFalse(AccountLevelGrant.objects.exists())
 
     def test_detail_is_scoped_to_user(self):
@@ -229,7 +229,7 @@ class AccountLevelGrantApiTests(APITestCase):
 
         second_response = self.client.post(revoke_url, {}, format="json")
         self.assertEqual(second_response.status_code, 400)
-        self.assertIn("grant", second_response.data)
+        self.assertEqual(second_response.data["errors"][0]["attr"], "grant")
 
         expired_grant = AccountLevelGrant.objects.create(
             user=self.user,
@@ -244,7 +244,7 @@ class AccountLevelGrantApiTests(APITestCase):
         )
         expired_response = self.client.post(expired_url, {}, format="json")
         self.assertEqual(expired_response.status_code, 400)
-        self.assertIn("grant", expired_response.data)
+        self.assertEqual(expired_response.data["errors"][0]["attr"], "grant")
 
     def test_revoke_is_scoped_to_user_and_requires_permission(self):
         grant = AccountLevelGrant.objects.create(
