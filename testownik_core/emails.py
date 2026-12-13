@@ -110,7 +110,9 @@ def send_email(
     email.attach_alternative(html_message, "text/html")
 
     try:
-        return email.send(fail_silently=fail_silently) == 1
+        # Django does not allow both; a connection has its own `fail_silently`.
+        sent = email.send() if connection else email.send(fail_silently=fail_silently)
+        return sent == 1
     except Exception as e:
         logger.error(f"Failed to send email to {recipient_list}: {e}")
         if not fail_silently:
