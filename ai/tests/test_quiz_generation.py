@@ -365,6 +365,7 @@ class QuizGenerationAPITests(APITestCase):
             job = self.generate()
 
         self.assertEqual((job["status"], job["stage"], job["error"]), ("succeeded", "done", None))
+        self.assertEqual((job["calls_done"], job["calls_total"]), (1, 1))
         self.assertEqual(AIQuizGenerationJob.objects.get().error_code, "")
 
     def test_a_job_expired_while_reading_makes_no_provider_calls(self):
@@ -386,10 +387,11 @@ class QuizGenerationAPITests(APITestCase):
             self.assertEqual(self.post().status_code, 202)
             cache.clear()  # Another process has its own cache.
 
-        response = self.post()
+        for _ in range(5):  # Refused retries must not prolong the wait.
+            response = self.post()
+            self.assertEqual(response.status_code, 429)
+            self.assertTrue(0 < int(response["Retry-After"]) <= 60)
 
-        self.assertEqual(response.status_code, 429)
-        self.assertTrue(0 < int(response["Retry-After"]) <= 60)
         AIQuizGenerationJob.objects.update(created_at=timezone.now() - timedelta(minutes=2))
         self.assertEqual(self.post().status_code, 202)
 
@@ -626,6 +628,16 @@ class QuizGenerationAPITests(APITestCase):
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.data["exceeded_window"], "model_unavailable")
 
+    def test_models_disabled_while_queued_fail_the_job_as_unavailable(self):
+        with patch("ai.quiz_generator.service._enqueue"):
+            job_id = self.post().data["id"]
+        AIModel.objects.filter(provider="openai").update(active=False)
+
+        run_quiz_generation_job(job_id)
+
+        error = self.client.get(f"{URL}{job_id}/").data["error"]
+        self.assertEqual((error["code"], error["quota"]), ("model_unavailable", None))
+
     def test_output_is_capped_per_call(self):
         self.succeeded()
         self.assertEqual(self.create.call_args.kwargs["max_completion_tokens"], 8_000)
@@ -713,6 +725,12 @@ class QuizGenerationAPITests(APITestCase):
         self.assertNotIn("</DOCUMENT>", self.create.call_args.kwargs["messages"][1]["content"])
 
     # Uploads
+
+    def test_empty_file_error_is_a_plain_list(self):
+        response = self.post(pdf_files=[pdf_upload(), SimpleUploadedFile("pusty.pdf", b"", "application/pdf")])
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["errors"], {"pdf_files": ["The submitted file is empty."]})
 
     def test_non_pdf_upload_returns_bad_request(self):
         response = self.post(pdf_files=pdf_upload(b"not a pdf at all"))

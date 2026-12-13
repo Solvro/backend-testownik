@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from django.conf import settings
 from django.db import IntegrityError, InterfaceError, OperationalError, connection, transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 
 from ai.models import AIQuizGenerationJob, AIQuizGenerationSource, AIUsageScope
@@ -282,12 +282,15 @@ def run_quiz_generation_job(job_id) -> None:
         )
         _with_reconnect(lambda: _save_result(job, quiz))
     except QuizGenerationQuotaExceeded as error:
-        _fail(
-            job,
-            "quota_exceeded",
-            "Your AI limit does not cover this quiz.",
-            QuotaDecisionSerializer(error.decision).data,
-        )
+        if error.decision["exceeded_window"] == "model_unavailable":
+            _fail(job, "model_unavailable", "No AI model is available for quiz generation right now.")
+        else:
+            _fail(
+                job,
+                "quota_exceeded",
+                "Your AI limit does not cover this quiz.",
+                QuotaDecisionSerializer(error.decision).data,
+            )
     except AIUsageAccessDenied as error:
         _fail(job, error.code, "AI features are not available for this account.")
     except QuizGenerationError as error:
@@ -308,6 +311,7 @@ def _save_result(job, quiz):
             status=Status.SUCCEEDED,
             stage=Stage.DONE,
             progress=PROGRESS[Stage.DONE],
+            calls_done=F("calls_total"),  # Reports stop when a job expires, and may fail.
             result=quiz,
             error_code="",
             error_message="",

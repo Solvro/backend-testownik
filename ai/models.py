@@ -332,7 +332,10 @@ class AIQuizGenerationJob(models.Model):
     question_count = models.PositiveSmallIntegerField()
     difficulty = models.CharField(max_length=10)
     requested_model = models.CharField(max_length=100, blank=True)
-    model = models.ForeignKey(AIModel, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    # Not related_name="+": renaming a model updates its visible relations (update_model_row).
+    model = models.ForeignKey(
+        AIModel, on_delete=models.SET_NULL, null=True, blank=True, related_name="quiz_generation_jobs"
+    )
     result = models.JSONField(null=True, blank=True)
     error_code = models.CharField(max_length=50, blank=True)
     error_message = models.TextField(blank=True)

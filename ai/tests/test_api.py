@@ -12,6 +12,7 @@ from ai.models import (
     AIChatMessage,
     AIFallbackGrant,
     AIModel,
+    AIQuizGenerationJob,
     AIUsageDailyAggregate,
     AIUsageEvent,
     AIUsageSettings,
@@ -676,12 +677,15 @@ class AIModelEditingTests(APITestCase):
         grant = AIFallbackGrant.objects.create(user=self.user, model=old)
         conversation = AIChatConversation.objects.create(user=self.user)
         message = AIChatMessage.objects.create(conversation=conversation, role="assistant", model=old, order=0)
+        job = AIQuizGenerationJob.objects.create(
+            user=self.user, status="succeeded", question_count=1, difficulty="easy", model=old
+        )
         row = dict(AIModelSerializer(old).data)
         row.update(original_model=old.pk, model="renamed-model", cache_write_weight="1.25")
         response = self.client.put("/api/ai/usage/admin/models/bulk/", [row], format="json")
         self.assertEqual(response.status_code, 200, response.data)
         self.assertFalse(AIModel.objects.filter(pk=old.pk).exists())
-        for record in (event, aggregate, grant, message):
+        for record in (event, aggregate, grant, message, job):
             record.refresh_from_db()
             self.assertEqual(record.model_id, "renamed-model")
         self.assertEqual(str(event.credits), "12.500000")

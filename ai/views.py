@@ -380,9 +380,9 @@ class QuizGenerationThrottle(UserRateThrottle):
     rate = "5/m"
 
     def allow_request(self, request, view):
+        # The database first: super() counts every request it allows, so a retry refused here
+        # would otherwise prolong the wait.
         self.db_wait = None
-        if not super().allow_request(request, view):
-            return False
         now = timezone.now()
         window = timedelta(seconds=self.duration)
         started = list(
@@ -390,13 +390,21 @@ class QuizGenerationThrottle(UserRateThrottle):
             .order_by("-created_at")
             .values_list("created_at", flat=True)[: self.num_requests]
         )
-        if len(started) < self.num_requests:
-            return True
-        self.db_wait = (started[-1] + window - now).total_seconds()
-        return False
+        if len(started) >= self.num_requests:
+            self.db_wait = (started[-1] + window - now).total_seconds()
+            return False
+        return super().allow_request(request, view)
 
     def wait(self):
         return super().wait() if self.db_wait is None else self.db_wait
+
+
+def _flat_errors(serializer):
+    """Field errors as plain lists; a ListField reports the errors of its items by index."""
+    return {
+        field: [message for item in errors.values() for message in item] if isinstance(errors, dict) else errors
+        for field, errors in serializer.errors.items()
+    }
 
 
 def _own_generation_jobs(user):
@@ -455,7 +463,7 @@ class GenerateQuizView(generics.GenericAPIView):
         if not serializer.is_valid():
             # One 400 body for this endpoint: field errors travel under "errors".
             return Response(
-                {"code": "invalid_request", "detail": "The request is invalid.", "errors": serializer.errors},
+                {"code": "invalid_request", "detail": "The request is invalid.", "errors": _flat_errors(serializer)},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         data = serializer.validated_data
