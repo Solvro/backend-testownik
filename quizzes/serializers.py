@@ -164,6 +164,10 @@ class QuestionSerializer(serializers.ModelSerializer):
         if new_quiz and new_quiz.folder.folder_type == FolderType.TRASH:
             raise serializers.ValidationError({"quiz": "Cannot add questions to a deleted quiz."})
 
+        if self.context.get("restoring"):
+            # A version may predate the type rules; it comes back as it was.
+            return data
+
         instance = self.instance
         # Nested serializers do not receive an instance from DRF. Resolve it
         # within this quiz once, so omitted types keep their current value.

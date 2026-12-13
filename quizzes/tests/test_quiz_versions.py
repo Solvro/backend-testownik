@@ -14,7 +14,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from quizzes.models import Answer, Question, Quiz, QuizVersion, QuizVersionSource
-from quizzes.services.history import decode_snapshot, restore_payload
+from quizzes.services.history import build_snapshot, decode_snapshot, encode_snapshot, restore_payload
 from uploads.models import UploadedImage
 from users.models import User
 
@@ -371,6 +371,28 @@ class QuizVersionTestCase(QuizHistoryTestCase):
         self.assertEqual(restored.type, "open")
         self.assertEqual(restored.open_matching, "similar")
         self.assertTrue(restored.is_ai_generated)
+
+    def test_restoring_accepts_content_from_before_the_type_rules(self):
+        quiz = self.create_quiz([_question("Stare", 1), _question("Puste", 2)])
+        old, empty = (Question.objects.get(id=q["id"]) for q in quiz["questions"])
+        old.answers.update(is_correct=True)
+        empty.answers.all().delete()
+        version = QuizVersion.objects.get(quiz_id=quiz["id"])
+        version.snapshot = encode_snapshot(build_snapshot(Quiz.objects.get(id=quiz["id"])))
+        version.save()
+        Quiz.objects.get(id=quiz["id"]).questions.all().delete()
+
+        response = self.client.post(reverse("quiz-restore-version", args=[quiz["id"], 1]))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        restored = {q["id"]: q for q in response.data["questions"]}
+        self.assertEqual([a["is_correct"] for a in restored[str(old.id)]["answers"]], [True, True])
+        self.assertEqual(restored[str(empty.id)]["answers"], [])
+        # Only restoring is lenient: saving the same content is still refused.
+        response = self.client.patch(
+            reverse("quiz-detail", args=[quiz["id"]]), {"questions": list(restored.values())}, format="json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_only_editors_see_and_restore_history(self):
         quiz = self.create_quiz([_question("Pierwsze")])

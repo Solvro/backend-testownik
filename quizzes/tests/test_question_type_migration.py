@@ -2,12 +2,16 @@ import json
 import uuid
 import zlib
 from importlib import import_module
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from django.apps import apps
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TransactionTestCase
 
+from quizzes.models import Answer, Question, Quiz, QuizVersion
+from quizzes.services.history import build_snapshot, decode_snapshot, encode_snapshot
 from users.models import User
 
 
@@ -228,3 +232,50 @@ class QuestionTypeMigrationTestCase(TransactionTestCase):
                         self.assertFalse(questions[str(tf.pk)]["tf_answer"])
         finally:
             self.migrate(self.current)
+
+
+class MultipleChoiceMigrationTestCase(TransactionTestCase):
+    def test_single_choice_without_one_correct_answer_becomes_multiple_choice(self):
+        user = User.objects.create(email="migration@example.com", student_number="123456")
+        quiz = Quiz.objects.create(title="Migration", creator=user, folder=user.root_folder)
+        cases = [
+            ("single_choice", [True, False], "single_choice"),
+            ("single_choice", [False, False], "multiple_choice"),
+            ("single_choice", [True, True, False], "multiple_choice"),
+            ("single_choice", [], "single_choice"),
+            ("multiple_choice", [True], "multiple_choice"),
+            ("true_false", [True, True], "true_false"),
+            ("open", [True, True], "open"),
+        ]
+        expected = {}
+        for order, (question_type, flags, result) in enumerate(cases, 1):
+            question = Question.objects.create(quiz=quiz, order=order, type=question_type)
+            expected[str(question.id)] = result
+            for index, is_correct in enumerate(flags, 1):
+                Answer.objects.create(question=question, order=index, text="Ż", is_correct=is_correct)
+        before = build_snapshot(quiz)
+        valid = {**before, "questions": before["questions"][:1]}
+        versions = [
+            QuizVersion.objects.create(
+                quiz=quiz, version=number, source="create", title="Migration", snapshot=encode_snapshot(snapshot)
+            )
+            for number, snapshot in enumerate([before, before, before, valid], 1)
+        ]
+
+        module = import_module("quizzes.migrations.0039_multiple_choice_without_one_correct")
+        with patch.object(module, "VERSION_BATCH_SIZE", 2):
+            for _ in range(2):  # Running it again changes nothing.
+                module.forwards(apps, SimpleNamespace(connection=connection))
+
+                after = build_snapshot(quiz)
+                self.assertEqual({q["id"]: q["type"] for q in after["questions"]}, expected)
+                self.assertEqual(
+                    [{**q, "type": None} for q in after["questions"]],
+                    [{**q, "type": None} for q in before["questions"]],
+                )
+                for version in versions[:3]:
+                    version.refresh_from_db()
+                    self.assertEqual(decode_snapshot(version.snapshot), after)
+                original = bytes(versions[3].snapshot)
+                versions[3].refresh_from_db()
+                self.assertEqual(bytes(versions[3].snapshot), original)

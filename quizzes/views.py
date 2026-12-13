@@ -1064,7 +1064,7 @@ class QuizViewSet(viewsets.ModelViewSet):
                 data=payload,
                 partial=True,
                 # The images were loaded once above; the rows reuse them.
-                context={**self.get_serializer_context(), "uploads": uploads},
+                context={**self.get_serializer_context(), "uploads": uploads, "restoring": True},
             )
             serializer.is_valid(raise_exception=True)
             serializer.save()
