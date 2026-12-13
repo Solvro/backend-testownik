@@ -1,5 +1,7 @@
 from unittest.mock import Mock, call, patch
 
+from django.core import mail
+from django.core.mail import get_connection
 from django.test import SimpleTestCase, override_settings
 
 from testownik_core.emails import _sanitize_email_header, send_email
@@ -126,3 +128,11 @@ class EmailServiceTests(SimpleTestCase):
         result = send_email("Subject", [])
         self.assertFalse(result)
         mock_logger.warning.assert_called_once()
+
+    def test_sends_over_given_connection(self):
+        self.assertTrue(
+            send_email(
+                subject="Temat", recipient_list=["test@example.com"], content="Treść", connection=get_connection()
+            )
+        )
+        self.assertEqual(len(mail.outbox), 1)

@@ -430,6 +430,30 @@ class Comment(models.Model):
         self.save(update_fields=["is_deleted", "deleted_at"])
 
 
+class SuggestionStatus(models.TextChoices):
+    PENDING = "pending", "Oczekująca"
+    ACCEPTED = "accepted", "Przyjęta"
+    REJECTED = "rejected", "Odrzucona"
+
+
+class QuestionChangeSuggestion(models.Model):
+    """
+    A change to a question proposed in a comment on it, which people who can
+    edit the quiz accept or reject; see `quizzes.services.suggestions`.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    comment = models.OneToOneField(Comment, on_delete=models.CASCADE, related_name="suggestion")
+    base = models.JSONField(help_text="Content of the question the change was proposed for")
+    changes = models.JSONField(help_text="Proposed values of the changed fields; answers are the full new list")
+    status = models.CharField(max_length=16, choices=SuggestionStatus.choices, default=SuggestionStatus.PENDING)
+    resolved_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return f"QuestionChangeSuggestion(comment={self.comment_id}, status={self.status})"
+
+
 class QuizVersionSource(models.TextChoices):
     BASELINE = "baseline", "Stan sprzed historii"
     CREATE = "create", "Utworzenie"
@@ -439,6 +463,7 @@ class QuizVersionSource(models.TextChoices):
     AI = "ai", "Asystent AI"
     MCP = "mcp", "MCP"
     RESTORE = "restore", "Przywrócenie"
+    SUGGESTION = "suggestion", "Przyjęta sugestia"
 
 
 class QuizVersion(models.Model):

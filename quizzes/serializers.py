@@ -11,13 +11,15 @@ from quizzes.models import (
     Folder,
     FolderType,
     Question,
+    QuestionChangeSuggestion,
     Quiz,
     QuizRating,
     QuizSession,
     QuizVersion,
     SharedQuiz,
 )
-from quizzes.services.history import decode_snapshot
+from quizzes.services.history import decode_snapshot, question_snapshot
+from quizzes.services.question_validation import validate_question
 from uploads.models import UploadedImage
 from users.models import StudyGroup, User, UserSettings
 from users.serializers import (
@@ -950,9 +952,119 @@ class QuizRatingSerializer(serializers.ModelSerializer):
         return value
 
 
+class SuggestedAnswerSerializer(serializers.ModelSerializer):
+    id = serializers.UUIDField(required=False)
+
+    class Meta:
+        model = Answer
+        fields = ["id", "order", "text", "is_correct"]
+        extra_kwargs = {
+            "text": {"required": True, "trim_whitespace": False},
+            "is_correct": {"required": True},
+        }
+
+
+class SuggestedContentSerializer(serializers.ModelSerializer):
+    """The parts of a question which a suggestion can change."""
+
+    answers = SuggestedAnswerSerializer(many=True, required=False)
+
+    class Meta:
+        model = Question
+        fields = ["text", "explanation", "type", "open_matching", "answers"]
+        # Compared with the stored question, so kept exactly as sent.
+        extra_kwargs = {"text": {"trim_whitespace": False}, "explanation": {"trim_whitespace": False}}
+
+
+class RejectUnknownFieldsMixin:
+    """Dropping an unknown field would accept a suggestion without making all of its changes."""
+
+    def to_internal_value(self, data):
+        unknown = sorted(set(data) - set(self.fields)) if isinstance(data, dict) else []
+        if unknown:
+            raise serializers.ValidationError({field: "A suggestion cannot set this field." for field in unknown})
+        return super().to_internal_value(data)
+
+
+class ChangedAnswerSerializer(RejectUnknownFieldsMixin, SuggestedAnswerSerializer):
+    pass
+
+
+class SuggestedChangesSerializer(RejectUnknownFieldsMixin, SuggestedContentSerializer):
+    """Only the fields to change. `answers` is the full new list: existing
+    answers keep their `id` (and image), left out ones are removed."""
+
+    answers = ChangedAnswerSerializer(many=True, required=False)
+
+
+class QuestionChangeSuggestionSerializer(serializers.ModelSerializer):
+    """`base` is the question as its author saw it, with at least the changed
+    fields. It may be the whole question from the API; other fields are ignored."""
+
+    base = SuggestedContentSerializer()
+    changes = SuggestedChangesSerializer()
+
+    class Meta:
+        model = QuestionChangeSuggestion
+        # Not `resolved_by`: the owner of an anonymous quiz must stay hidden from its readers.
+        fields = ["base", "changes", "status", "resolved_at"]
+        read_only_fields = ["status", "resolved_at"]
+
+
+class AcceptSuggestionSerializer(serializers.Serializer):
+    force = serializers.BooleanField(default=False, help_text="Apply even if the question has changed since")
+
+
+def _comparable(content):
+    """Suggestable fields as plain data, in the order and form of a snapshot."""
+    result = {field: content[field] for field in SuggestedContentSerializer.Meta.fields if field in content}
+    if "answers" in result:
+        result["answers"] = sorted(
+            (
+                {
+                    "id": str(answer["id"]) if answer.get("id") else None,
+                    **{field: answer[field] for field in ("order", "text", "is_correct")},
+                }
+                for answer in result["answers"]
+            ),
+            key=lambda answer: (answer["order"], answer["id"] or ""),
+        )
+    return result
+
+
+def prepare_suggestion(question, base, changes):
+    """Model data for a suggestion to change `question`, checked against its current content."""
+    if question is None:
+        raise serializers.ValidationError({"suggestion": "A suggestion must be attached to a question."})
+    snapshot = question_snapshot(question)
+    current, base, changes = _comparable(snapshot), _comparable(base), _comparable(changes)
+    missing = sorted(changes.keys() - base.keys())
+    if missing:
+        raise serializers.ValidationError({"suggestion": {"base": f"Missing changed fields: {', '.join(missing)}."}})
+    if any(current[field] != value for field, value in base.items()):
+        raise serializers.ValidationError(
+            {"suggestion": {"base": "The question has changed since it was loaded. Reload it and try again."}}
+        )
+    changes = {field: value for field, value in changes.items() if value != current[field]}
+    if not changes:
+        raise serializers.ValidationError({"suggestion": {"changes": "The suggestion does not change anything."}})
+    for answer in changes.get("answers", []):
+        if answer["id"] is None:
+            del answer["id"]
+    validate_suggested_changes(question, changes)
+    return {"base": snapshot, "changes": changes}
+
+
+def validate_suggested_changes(question, changes):
+    # Like MCP edits, so the text of an older question which breaks the rules can still be fixed.
+    if "type" in changes or "answers" in changes:
+        validate_question(changes, question)
+
+
 class CommentSerializer(serializers.ModelSerializer):
     author = PublicUserSerializer(default=serializers.CurrentUserDefault(), read_only=True)
     is_reply = serializers.BooleanField(read_only=True)
+    suggestion = QuestionChangeSuggestionSerializer(required=False, allow_null=True)
 
     class Meta:
         model = Comment
@@ -963,6 +1075,7 @@ class CommentSerializer(serializers.ModelSerializer):
             "parent",
             "quiz",
             "question",
+            "suggestion",
             "created_at",
             "updated_at",
             "is_deleted",
@@ -1002,7 +1115,25 @@ class CommentSerializer(serializers.ModelSerializer):
         if question and quiz and str(question.quiz_id) != str(quiz.id):
             raise serializers.ValidationError({"question": "This question does not belong to the selected quiz"})
 
+        if self.instance:
+            if "suggestion" in data:
+                raise serializers.ValidationError({"suggestion": "Cannot change the suggestion of an existing comment"})
+            if "question" in data and question != self.instance.question and hasattr(self.instance, "suggestion"):
+                raise serializers.ValidationError({"question": "Cannot move a suggestion to a different question"})
+
         return data
+
+    @transaction.atomic
+    def create(self, validated_data):
+        suggestion = validated_data.pop("suggestion", None)
+        if suggestion is not None:
+            # Here rather than in `validate`, as the errors tell about the question
+            # content and the view checks access to the quiz after validating.
+            suggestion = prepare_suggestion(validated_data.get("question"), **suggestion)
+        comment = super().create(validated_data)
+        if suggestion is not None:
+            QuestionChangeSuggestion.objects.create(comment=comment, **suggestion)
+        return comment
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -1011,6 +1142,7 @@ class CommentSerializer(serializers.ModelSerializer):
             # Hide the original text but keep author attribution so the
             # thread still shows who posted the (now removed) comment.
             data["content"] = ""
+            data["suggestion"] = None
 
         return data
 
