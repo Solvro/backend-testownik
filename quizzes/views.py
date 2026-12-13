@@ -20,6 +20,7 @@ from oauth2_provider.contrib.rest_framework import OAuth2Authentication
 from rest_framework import generics, mixins, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import (
+    APIException,
     AuthenticationFailed,
     MethodNotAllowed,
     NotAuthenticated,
@@ -118,11 +119,17 @@ from quizzes.services.stats import (
 )
 from quizzes.throttling import CopyQuizThrottle, QuizStatsThrottle
 from quizzes.utils import parse_include_values, parse_positive_int_query_param
+from users.account_levels import active_grants_prefetch
 from users.models import AccountType
 
 logger = logging.getLogger(__name__)
 
 ALLOWED_STATS_SCOPES = {"me", "all"}
+
+
+def quiz_api_exception(exc: QuizOperationError) -> APIException:
+    exception_class = {400: ValidationError, 403: PermissionDenied, 404: NotFound}.get(exc.status_code, APIException)
+    return exception_class(exc.message)
 
 
 def resolve_default_authentication_classes():
@@ -193,7 +200,7 @@ class RandomQuestionView(APIView):
         try:
             random_question = get_random_recent_question(request.user)
         except QuizOperationError as exc:
-            return Response({"error": exc.message}, status=exc.status_code)
+            raise quiz_api_exception(exc) from exc
 
         return Response(
             {
@@ -242,7 +249,7 @@ class LastUsedQuizzesView(generics.ListAPIView):
                 avg_rating=Avg("ratings__score"),
                 review_count=Count("ratings", distinct=True),
             )
-            .prefetch_related(user_ratings)
+            .prefetch_related(user_ratings, active_grants_prefetch("creator"))
             .order_by("-sessions__updated_at")
             .distinct()
         )
@@ -279,7 +286,7 @@ class SearchQuizzesView(APIView):
     def get(self, request):
         query = urllib.parse.unquote(request.query_params.get("query", "")).strip()
         if not query:
-            return Response({"error": "Query parameter is required"}, status=400)
+            raise ValidationError("Query parameter is required")
 
         grouped_quizzes = grouped_search_quizzes(
             request.user,
@@ -319,7 +326,8 @@ class SearchQuizzesView(APIView):
                 description="Comma-separated list of extra data to include. "
                 "Available options: 'user_settings', 'current_session'.",
                 many=True,
-                style="simple",
+                style="form",
+                explode=False,
                 enum=["user_settings", "current_session"],
             )
         ]
@@ -363,7 +371,8 @@ class QuizViewSet(viewsets.ModelViewSet):
                     review_count=Count("ratings", distinct=True),
                 )
                 .prefetch_related(
-                    Prefetch("ratings", queryset=QuizRating.objects.filter(user=user), to_attr="_user_rating")
+                    Prefetch("ratings", queryset=QuizRating.objects.filter(user=user), to_attr="_user_rating"),
+                    active_grants_prefetch("creator"),
                 )
             )
 
@@ -385,6 +394,8 @@ class QuizViewSet(viewsets.ModelViewSet):
                     queryset=Answer.objects.select_related("image_upload"),
                 ),
                 "sharedquiz_set__user",
+                active_grants_prefetch("creator"),
+                active_grants_prefetch("sharedquiz_set__user"),
             )
 
         return queryset
@@ -410,7 +421,8 @@ class QuizViewSet(viewsets.ModelViewSet):
                 location=OpenApiParameter.QUERY,
                 description="Comma-separated list of extra data to include. Available options: 'preview_question'.",
                 many=True,
-                style="simple",
+                style="form",
+                explode=False,
                 enum=["preview_question"],
             ),
         ],
@@ -552,23 +564,25 @@ class QuizViewSet(viewsets.ModelViewSet):
         quiz = self.get_object()
 
         serializer = self.get_serializer(data=request.data)
-        if serializer.is_valid():
-            new_folder_id = serializer.validated_data["folder_id"]
-            destination = Folder.objects.get(pk=new_folder_id)
-            quiz.folder_id = new_folder_id
-            if destination.folder_type == FolderType.ARCHIVE:
-                quiz.archived_at = timezone.now()
-                quiz.deleted_at = None
-            elif destination.folder_type == FolderType.TRASH:
-                quiz.archived_at = None
-                quiz.deleted_at = timezone.now()
-            else:
-                quiz.archived_at = None
-                quiz.deleted_at = None
-            quiz.save(update_fields=["folder_id", "archived_at", "deleted_at", "updated_at"])
-            return Response({"status": "Quiz moved successfully"})
 
-        return Response(serializer.errors, status=400)
+        serializer.is_valid(raise_exception=True)
+
+        new_folder_id = serializer.validated_data["folder_id"]
+        destination = Folder.objects.get(pk=new_folder_id)
+        quiz.folder_id = new_folder_id
+
+        if destination.folder_type == FolderType.ARCHIVE:
+            quiz.archived_at = timezone.now()
+            quiz.deleted_at = None
+        elif destination.folder_type == FolderType.TRASH:
+            quiz.archived_at = None
+            quiz.deleted_at = timezone.now()
+        else:
+            quiz.archived_at = None
+            quiz.deleted_at = None
+
+        quiz.save(update_fields=["folder_id", "archived_at", "deleted_at", "updated_at"])
+        return Response({"status": "Quiz moved successfully"})
 
     @action(
         detail=True,
@@ -881,7 +895,7 @@ class QuizViewSet(viewsets.ModelViewSet):
 
         question_id = serializer.validated_data["question_id"]
         if not question_id:
-            return Response({"error": "question_id is required"}, status=400)
+            raise ValidationError("question_id is required")
 
         selected_answers = serializer.validated_data["selected_answers"]
         next_question_id = request.data.get("next_question", UNSET)
@@ -895,7 +909,7 @@ class QuizViewSet(viewsets.ModelViewSet):
                 next_question_id=next_question_id,
             )
         except QuizOperationError as exc:
-            return Response({"error": exc.message}, status=exc.status_code)
+            raise quiz_api_exception(exc) from exc
 
         return Response(AnswerRecordSerializer(result.record).data, status=201)
 
@@ -1001,8 +1015,10 @@ class QuizViewSet(viewsets.ModelViewSet):
             # the first version, so the history is never empty.
             with transaction.atomic():
                 ensure_baseline(Quiz.objects.select_for_update().get(pk=quiz.pk))
-        versions = quiz.versions.select_related("author", "author__photo_image", "author__custom_photo_image").defer(
-            "snapshot"
+        versions = (
+            quiz.versions.select_related("author", "author__photo_image", "author__custom_photo_image")
+            .prefetch_related(active_grants_prefetch("author"))
+            .defer("snapshot")
         )
         return Response(QuizVersionSerializer(versions, many=True, context={"request": request}).data)
 
@@ -1075,9 +1091,11 @@ class SharedQuizViewSet(viewsets.ModelViewSet):
             SharedQuiz.objects.filter(_filter)
             .select_related("user", "user__photo_image", "user__custom_photo_image", "study_group")
             .prefetch_related(
+                active_grants_prefetch("user"),
                 Prefetch(
                     "quiz",
-                    queryset=Quiz.objects.annotate(questions_count=Count("questions", distinct=True)).select_related(
+                    queryset=Quiz.objects.annotate(questions_count=Count("questions", distinct=True))
+                    .select_related(
                         "creator",
                         "creator__photo_image",
                         "creator__custom_photo_image",
@@ -1085,8 +1103,9 @@ class SharedQuizViewSet(viewsets.ModelViewSet):
                         "folder__owner",
                         "folder__owner__photo_image",
                         "folder__owner__custom_photo_image",
-                    ),
-                )
+                    )
+                    .prefetch_related(active_grants_prefetch("creator")),
+                ),
             )
         )
 
@@ -1137,22 +1156,14 @@ class ReportQuestionIssueView(APIView):
     def post(self, request):
         data = request.data
         if not data.get("quiz_id") or not data.get("question_id") or not data.get("issue"):
-            return Response({"error": "Missing data"}, status=400)
+            raise ValidationError("Missing data")
 
-        quiz = Quiz.objects.get(id=data.get("quiz_id"))
-        if not quiz:
-            return Response({"error": "Quiz not found"}, status=404)
+        quiz = generics.get_object_or_404(Quiz, id=data["quiz_id"])
 
         if request.user == quiz.creator:
-            return Response(
-                {"error": "You cannot report issues with your own questions"},
-                status=400,
-            )
+            raise ValidationError("You cannot report issues with your own questions")
 
-        try:
-            question = Question.objects.get(id=data.get("question_id"), quiz=quiz)
-        except Question.DoesNotExist:
-            return Response({"error": "Question not found"}, status=404)
+        question = generics.get_object_or_404(Question, id=data["question_id"], quiz=quiz)
 
         subject = "Zgłoszenie błędu w pytaniu"
         query_params = urllib.parse.urlencode({"scroll_to": f"question-{question.id}"})
@@ -1180,7 +1191,7 @@ class ReportQuestionIssueView(APIView):
             )
         except Exception as e:
             logger.exception("Email sending failed: %s", str(e))
-            return Response({"error": "Email sending failed"}, status=500)
+            raise APIException("Email sending failed")
 
         return Response({"status": "ok"}, status=201)
 
@@ -1283,18 +1294,16 @@ class FolderViewSet(viewsets.ModelViewSet):
         folder = self.get_object()
 
         if folder.folder_type in Folder.PROTECTED_FOLDER_TYPES:
-            return Response(
-                {"error": f"Cannot move {folder.get_folder_type_display().lower()} folder."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+            raise PermissionDenied(f"Cannot move {folder.get_folder_type_display().lower()} folder.")
 
         serializer = self.get_serializer(data=request.data)
-        if serializer.is_valid():
-            folder.parent_id = serializer.validated_data["parent_id"]
-            folder.save()
-            return Response({"status": "Folder moved successfully"}, status=status.HTTP_200_OK)
 
-        return Response(serializer.errors, status=400)
+        serializer.is_valid(raise_exception=True)
+
+        folder.parent_id = serializer.validated_data["parent_id"]
+        folder.save()
+
+        return Response({"status": "Folder moved successfully"}, status=status.HTTP_200_OK)
 
 
 class QuizRatingViewSet(viewsets.ModelViewSet):
@@ -1316,6 +1325,7 @@ class QuizRatingViewSet(viewsets.ModelViewSet):
         return (
             QuizRating.objects.filter(accessible_quizzes_q(user))
             .select_related("quiz", "user", "user__photo_image", "user__custom_photo_image")
+            .prefetch_related(active_grants_prefetch("user"))
             .distinct()
         )
 
@@ -1363,6 +1373,7 @@ class CommentViewSet(viewsets.ModelViewSet):
         return (
             Comment.objects.filter(accessible_quizzes_q(user))
             .select_related("author", "author__photo_image", "author__custom_photo_image", "parent")
+            .prefetch_related(active_grants_prefetch("author"))
             .distinct()
         )
 
@@ -1427,6 +1438,7 @@ class LibraryView(APIView):
             Folder.objects.filter(parent_id=folder_id)
             .filter(Q(owner=user) | ~Q(folder_type=FolderType.TRASH))
             .select_related("owner", "owner__photo_image", "owner__custom_photo_image")
+            .prefetch_related(active_grants_prefetch("owner"))
             .distinct()
             .order_by("-created_at")
         )
@@ -1441,6 +1453,7 @@ class LibraryView(APIView):
                 "folder__owner__photo_image",
                 "folder__owner__custom_photo_image",
             )
+            .prefetch_related(active_grants_prefetch("folder__owner"))
             .distinct()
             .order_by("-created_at")
         )
@@ -1518,9 +1531,7 @@ class LibraryView(APIView):
             folder_id = user.root_folder_id
 
         if not self._has_access(user, folder_id):
-            return Response(
-                {"error": "You do not have permission to access this folder"}, status=status.HTTP_403_FORBIDDEN
-            )
+            raise PermissionDenied("You do not have permission to access this folder")
 
         items = list(self._get_subfolders(user, folder_id)) + list(self._get_quizzes(user, folder_id))
         return Response(

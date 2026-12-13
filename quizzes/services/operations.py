@@ -19,6 +19,7 @@ from quizzes.models import (
 from quizzes.permissions import DELETED_QUIZ_MESSAGE, not_guest_owned_q, quiz_is_deleted, user_has_quiz_read_access
 from quizzes.services.normalizer import normalize
 from quizzes.services.search import search_tokens
+from users.account_levels import active_grants_prefetch
 
 PUBLIC_VISIBILITY = 3
 UNSET = object()
@@ -51,6 +52,7 @@ def owned_quizzes_queryset(user):
     return (
         Quiz.objects.filter(folder__owner=user, folder__folder_type=FolderType.REGULAR)
         .select_related("creator")
+        .prefetch_related(active_grants_prefetch("creator"))
         .annotate(questions_count=Count("questions"))
         .order_by("-updated_at")
     )
@@ -84,6 +86,7 @@ def searchable_quizzes_queryset(user, query: str):
             )
         )
         .select_related("creator")
+        .prefetch_related(active_grants_prefetch("creator"))
         .annotate(questions_count=Count("questions"))
         .distinct()
     )

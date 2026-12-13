@@ -2,10 +2,11 @@ import logging
 
 from django.db import transaction
 from django.db.models import Q
+from django.http import QueryDict
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiExample, OpenApiResponse, extend_schema
 from rest_framework import mixins, permissions, viewsets
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.generics import GenericAPIView
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -15,9 +16,11 @@ from quizzes.models import Quiz, QuizSession, SharedQuiz
 from quizzes.permissions import IsInternalApiRequest
 from uploads.models import UploadedImage
 from uploads.utils import process_uploaded_image
+from users.account_levels import annotate_effective_account_level, get_effective_account_level
 from users.auth_cookies import set_jwt_cookies
-from users.models import AccountType, StudyGroup, User, UserSettings
+from users.models import AccountLevel, AccountType, StudyGroup, User, UserSettings
 from users.serializers import (
+    DeleteAccountSerializer,
     PublicUserSerializer,
     StudyGroupSerializer,
     UserSerializer,
@@ -148,20 +151,24 @@ class CurrentUserView(GenericAPIView):
 
         disallowed = set(data) - allowed_fields_patch
         if disallowed:
-            return Response(
-                f"Field '{next(iter(disallowed))}' is not allowed to be updated",
-                status=400,
-            )
+            raise ValidationError(f"Field '{next(iter(disallowed))}' is not allowed to be updated")
 
         serializer = self.get_serializer(request.user, data=data, partial=True)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=400)
+
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+
+        return Response(serializer.data)
 
 
 class UserPhotoView(APIView):
     permission_classes = [IsAuthenticated]
+
+    def _require_gold(self, user: User):
+        if user.account_type == AccountType.GUEST:
+            raise PermissionDenied("Guest users cannot update their profile.")
+        if get_effective_account_level(user) != AccountLevel.GOLD:
+            raise PermissionDenied("This feature requires a Gold account level.")
 
     @extend_schema(
         summary="Upload custom profile photo",
@@ -178,22 +185,20 @@ class UserPhotoView(APIView):
                 "required": ["photo"],
             }
         },
-        responses={200: UserSerializer},
+        responses={200: UserSerializer, 403: OpenApiResponse(description="Profile photo changes are not allowed")},
     )
     def post(self, request):
-        if request.user.account_type == AccountType.GUEST:
-            raise PermissionDenied("Guest users cannot update their profile.")
+        self._require_gold(request.user)
+
         if "photo" not in request.FILES:
-            return Response({"error": "No photo provided"}, status=400)
+            raise ValidationError("No photo provided")
 
         try:
             processed_file, width, height, content_type = process_uploaded_image(request.FILES["photo"])
         except Exception:
             # Truncated images pass verify() and only fail while decoding (OSError etc.).
             logger.warning("Photo upload failed for user %s", request.user.id, exc_info=True)
-            return Response(
-                {"error": "Invalid image file. Accepted formats: JPEG, PNG, GIF, WEBP, AVIF (max 10MB)."}, status=400
-            )
+            raise ValidationError("Invalid image file. Accepted formats: JPEG, PNG, GIF, WEBP, AVIF (max 10MB).")
 
         img = UploadedImage.objects.create(
             image=processed_file,
@@ -216,7 +221,7 @@ class UserPhotoView(APIView):
     @extend_schema(
         summary="Delete custom profile photo",
         description="Removes the custom profile photo, reverting to the USOS/DiceBear photo.",
-        responses={200: UserSerializer},
+        responses={200: UserSerializer, 403: OpenApiResponse(description="Profile photo changes are not allowed")},
     )
     def delete(self, request):
         if request.user.account_type == AccountType.GUEST:
@@ -305,7 +310,7 @@ class UserViewSet(mixins.RetrieveModelMixin, mixins.ListModelMixin, viewsets.Gen
                 )
             else:
                 return self.queryset.none()
-            return self.queryset.filter(filters)
+            return annotate_effective_account_level(self.queryset.filter(filters))
         else:
             return self.queryset.none()
 
@@ -355,15 +360,7 @@ class DeleteAccountView(APIView):
     @extend_schema(
         summary="Delete user account",
         description="Deletes the user account. Optionally transfer quizzes to another user.",
-        request={
-            "application/json": {
-                "type": "object",
-                "properties": {
-                    "transfer_to_user_id": {"type": "string", "format": "uuid"},
-                },
-                "required": [],
-            }
-        },
+        request=DeleteAccountSerializer,
         responses={
             200: OpenApiTypes.OBJECT,
             404: OpenApiResponse(description="Transfer target user not found"),
@@ -382,19 +379,23 @@ class DeleteAccountView(APIView):
         ],
     )
     def post(self, request):
-        transfer_to_user_id = request.data.get("transfer_to_user_id")
+        # Optional HTML fields normally treat an empty string as omitted. Here omission
+        # means deleting without a transfer, so a blank target must fail validation.
+        data = request.data.dict() if isinstance(request.data, QueryDict) else request.data
+        serializer = DeleteAccountSerializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        transfer_to_user_id = serializer.validated_data.get("transfer_to_user_id")
         transfer_to_user = None
 
         if transfer_to_user_id:
+            if transfer_to_user_id == request.user.pk:
+                raise ValidationError({"transfer_to_user_id": "Choose a different user to receive the quizzes."})
             try:
                 transfer_to_user = User.objects.get(id=transfer_to_user_id)
             except User.DoesNotExist:
-                return Response({"error": "User to transfer quizzes to not found"}, status=404)
+                raise NotFound("User to transfer quizzes to not found")
             if transfer_to_user.root_folder is None:
-                return Response(
-                    {"error": "Transfer target user has no root folder"},
-                    status=400,
-                )
+                raise ValidationError("Transfer target user has no root folder")
 
         with transaction.atomic():
             if transfer_to_user is not None:

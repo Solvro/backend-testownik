@@ -1,6 +1,8 @@
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 
+@extend_schema_field({"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]})
 class AuthorizationParameterValueField(serializers.Field):
     def to_internal_value(self, data):
         if isinstance(data, str):

@@ -3,7 +3,8 @@ import os
 
 import dotenv
 from adrf.decorators import api_view as async_api_view
-from rest_framework.exceptions import APIException
+from drf_spectacular.utils import OpenApiResponse, extend_schema
+from rest_framework.exceptions import APIException, NotFound, ValidationError
 from rest_framework.response import Response
 from usos_api import USOSClient
 
@@ -20,13 +21,25 @@ CONSUMER_KEY = os.getenv("USOS_CONSUMER_KEY")
 CONSUMER_SECRET = os.getenv("USOS_CONSUMER_SECRET")
 
 
+@extend_schema(
+    responses={
+        200: {
+            "type": "object",
+            "properties": {
+                "terms": {"type": "array", "items": {"type": "object"}},
+                "courses": {"type": "array", "items": {"type": "object"}},
+            },
+        },
+        400: OpenApiResponse(description="No linked USOS account"),
+    }
+)
 @async_api_view(["GET"])
 async def get_grades(request):
     selected_term_id = request.GET.get("term_id")
     request_user = request.user
 
     if not request_user.usos_id:
-        return Response({"detail": "User does not have a linked USOS account."}, status=400)
+        raise ValidationError("User does not have a linked USOS account.")
     try:
         async with USOSClient(USOS_BASE_URL, CONSUMER_KEY, CONSUMER_SECRET, trust_env=True) as client:
             client.load_access_token(request_user.access_token, request_user.access_token_secret)
@@ -39,10 +52,10 @@ async def get_grades(request):
             )
             term_ids = requested_term_ids or list(ects_by_term.keys())
             if not term_ids:
-                return Response({"detail": "No grade data found for this user."}, status=404)
+                raise NotFound("No grade data found for this user.")
 
             if not reports_by_term:
-                return Response({"detail": "No grade data found for this user."}, status=404)
+                raise NotFound("No grade data found for this user.")
 
             terms = await get_terms(term_ids)
 
@@ -75,17 +88,23 @@ async def get_grades(request):
                 "courses": serialized_grades["courses"],
             }
         )
-    except APIException as e:
+    except (NotFound, ValidationError):
+        raise
+    except APIException as error:
         logger.error(
-            f"API error occurred for user {request_user.id}: {str(e)}",
+            "API error occurred for user %s: %s",
+            request_user.id,
+            str(error),
             exc_info=True,
             extra={"user_id": request_user.id, "term_id": selected_term_id},
         )
-        return Response({"detail": "API error"}, status=500)
-    except Exception as e:
+        raise APIException("API error") from error
+    except Exception as error:
         logger.error(
-            f"Unexpected error occurred for user {request_user.id}: {str(e)}",
+            "Unexpected error occurred for user %s: %s",
+            request_user.id,
+            str(error),
             exc_info=True,
             extra={"user_id": request_user.id, "term_id": selected_term_id},
         )
-        return Response({"detail": "An unexpected error occurred"}, status=500)
+        raise APIException("An unexpected error occurred") from error
