@@ -33,10 +33,10 @@ class SchemaTagTests(SimpleTestCase):
 
     def test_custom_error_codes_and_quota_decisions(self):
         schemas = self.schema["components"]["schemas"]
-        self.assertTrue({"user_banned", "token_not_valid"} <= set(schemas["AuthErrorCodeEnum"]["enum"]))
-        self.assertTrue(
-            {"guest_not_allowed", "account_disabled", "ai_disabled", "user_banned"}
-            <= set(schemas["AccessErrorCodeEnum"]["enum"])
+        self.assertLessEqual({"user_banned", "token_not_valid"}, set(schemas["AuthErrorCodeEnum"]["enum"]))
+        self.assertLessEqual(
+            {"guest_not_allowed", "account_disabled", "ai_disabled", "user_banned"},
+            set(schemas["AccessErrorCodeEnum"]["enum"]),
         )
         responses = self.schema["paths"]["/api/ai/usage/check/"]["post"]["responses"]
         for code in ("409", "429"):
