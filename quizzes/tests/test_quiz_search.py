@@ -95,3 +95,14 @@ class QuizSearchTests(APITestCase):
 
     def test_mcp_words_in_different_order(self):
         self.assertTrue(searchable_quizzes_queryset(self.searcher, "projektami zarzadzanie").exists())
+
+    def test_extra_whitespace_gives_same_results(self):
+        normal = self.search("zarzadzanie projektami")
+        messy = self.search("    zarzadzanie     projektami       ")
+        self.assertEqual(messy.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.public_titles(messy), self.public_titles(normal))
+
+    def test_mcp_extra_whitespaces_gives_same_results(self):
+        normal = searchable_quizzes_queryset(self.searcher, "zarzadzanie projektami")
+        messy = searchable_quizzes_queryset(self.searcher, "    zarzadzanie     projektami       ")
+        self.assertEqual(list(messy.values_list("id", flat=True)), list(normal.values_list("id", flat=True)))
