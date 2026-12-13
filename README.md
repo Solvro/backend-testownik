@@ -1,228 +1,102 @@
-# <img src="https://github.com/Solvro/web-testownik/blob/main/public/favicon/192x192.png?raw=true" width="24"> Testownik Solvro - Backend
+<!-- README template: Solvro/pm-testownik/docs/readme/template.md -->
 
-<div align="center">
+<p align="center">
+  <a href="https://testownik.solvro.pl">
+    <img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/logo.svg" width="285" alt="Testownik">
+  </a>
+</p>
 
-![Python](https://img.shields.io/badge/python-%233776AB.svg?style=for-the-badge&logo=python&logoColor=white)
-![Django](https://img.shields.io/badge/django-%23092E20.svg?style=for-the-badge&logo=django&logoColor=white)
-![DjangoREST](https://img.shields.io/badge/DJANGO-REST-ff1709?style=for-the-badge&logo=django&logoColor=white&color=ff1709&labelColor=gray)
+<h1 align="center">Backend and API</h1>
 
-**Twoje narzędzie do nauki na Politechnice Wrocławskiej**
+<p align="center">The Django API behind Testownik: accounts, quizzes, study progress and the MCP server.</p>
 
-[🌐 Odwiedź aplikację](https://testownik.solvro.pl) • [🧑‍💻 Repozytorium frontend](https://github.com/Solvro/web-testownik) • [🛠️ API Swagger](https://testownik.solvro.pl/api/)
+<p align="center">
+  <a href="https://testownik.solvro.pl">Open Testownik</a> ·
+  <a href="https://testownik.solvro.pl/api/">API documentation</a> ·
+  <a href="https://github.com/Solvro/backend-testownik/issues/new">Report a problem</a>
+</p>
 
-</div>
+## <img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/terminal.svg" alt=""> Local setup
 
----
-
-## 📖 O projekcie
-
-**Testownik Solvro** to platforma edukacyjna stworzona przez [KN Solvro](https://github.com/Solvro) dla studentów Politechniki Wrocławskiej. Aplikacja umożliwia tworzenie, rozwiązywanie i udostępnianie quizów, pomagając w przygotowaniu do sesji egzaminacyjnej.
-
----
-
-## 🚀 Uruchomienie lokalne
-
-### Wymagania
-
-- Python **3.10+**
-- pip
-
-### Instalacja
-
-1. **Sklonuj repozytorium**
-
-   ```bash
-   git clone https://github.com/Solvro/backend-testownik.git
-   cd backend-testownik
-   ```
-
-2. **Utwórz i aktywuj środowisko wirtualne**
-
-   ```bash
-   python -m venv .venv
-   source .venv/bin/activate        # Linux / macOS
-   .venv\Scripts\activate           # Windows
-   ```
-
-3. **Zainstaluj zależności**
-
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-4. **Skopiuj plik środowiskowy**
-
-   ```
-   cp .env.example .env
-   ```
-
-5. **Wykonaj migracje bazy danych**
-
-   ```bash
-   python manage.py migrate
-   ```
-
-6. **(Opcjonalnie) Stwórz konto administratora**
-
-   ```bash
-   python manage.py createsuperuser
-   ```
-
-7. **Uruchom serwer deweloperski**
-
-   ```bash
-   python manage.py runserver
-   ```
-
-Po uruchomieniu API będzie dostępne pod:  
-[http://localhost:8000/](http://localhost:8000/)
-
-Zdjęcia profilowe i generowanie quizów z PDF wymagają osobnego workera: `python manage.py db_worker --backend background --queue-name '*'`. Worker wykonuje jedno zadanie naraz, a generowanie quizu trwa do kilku minut, więc na produkcji kolejkę `ai` powinien obsługiwać osobny worker (`--queue-name ai`). Przy `DEBUG=True` zadania są przetwarzane od razu w żądaniu; aby lokalnie zobaczyć postęp generowania, ustaw `BACKGROUND_TASKS_INLINE=False` i uruchom workera.
-
----
-
-## 📜 Najważniejsze komendy
-
-| Komenda                            | Opis                          |
-| ---------------------------------- | ----------------------------- |
-| `python manage.py runserver`       | Uruchamia serwer deweloperski |
-| `python manage.py migrate`         | Wykonuje migracje bazy danych |
-| `python manage.py createsuperuser` | Tworzy konto administratora   |
-| `pip install -r requirements.txt`  | Instaluje zależności          |
-
----
-
-## 🛠️ Stack technologiczny
-
-- **Język:** Python 3
-- **Framework:** Django + Django REST Framework
-- **Baza danych:** PostgreSQL (prod) / SQLite (dev)
-- **Uwierzytelnianie:** JWT (JSON Web Tokens)
-- **Integracja z USOS:** [`usos-api`](https://pypi.org/project/usos-api/)
-- **Dokumentacja API:** DRF Spectacular • Swagger UI
-
----
-
-## 🤝 Kontrybucja
-
-Chcesz pomóc w rozwoju Testownika? Let's go!
-
-1. Sforkuj repozytorium (tylko jeśli jeszcze nie jesteś w teamie testownika)
-2. Stwórz branch dla swojej funkcji (`git checkout -b feat/amazing-feature`)
-3. Commituj zmiany (`git commit -m 'feat: add amazing feature'`)
-4. Wypchnij branch (`git push origin feature/amazing-feature`)
-5. Otwórz Pull Request
-
-Aby było nam wszystkim łatwiej stosuj się do tych zasad przy tworzeniu branchy oraz commitów.
-
-### 🪾 Nazewnictwo branchy
-
-Każdy branch powinien zawierać **prefiks określający typ zmiany** oraz **numer GitHub Issue**.
-
-**Format**
-
-```
-<prefix>/<issue>-short-description
-```
-
-**Dostępne prefiksy**
-
-- `feat/` - nowe funkcje
-- `fix/` - poprawki błędów
-- `hotfix/` - krytyczne poprawki produkcyjne
-- `design/` - zmiany UI/UX
-- `refactor/` - poprawa kodu bez zmiany działania
-- `test/` - testy
-- `docs/` - dokumentacja
-
-**Przykłady**
-
-```
-feat/123-add-usos-integration
-fix/87-token-refresh-bug
-refactor/210-cleanup-serializers
-```
-
-
-### 🧹 Pre-commit i jakość kodu
-
-W projekcie używamy [pre-commit](https://pre-commit.com/) oraz [ruff](https://docs.astral.sh/ruff/) do automatycznego formatowania i lintowania kodu przy każdym `git commit`.
-
-**Instalacja narzędzi deweloperskich**
-
-   ```bash
-      pip install -r requirements-dev.txt
-   ```
-
-**Instalacja hooków pre-commit**
-
-   ```bash
-      pre-commit install
-   ```
-
-**Ręczne uruchomienie wszystkich hooków**
-
-   ```bash
-      pre-commit run --all-files
-   ```
-
-
-Po instalacji hooków, przy każdym `git commit` automatycznie uruchomią się:
-
-- `ruff` – linting i sortowanie importów
-
-- `ruff-format` – formatowanie kodu
-
-
-### ✍️ Format commitów
-
-Stosujemy standard [**Conventional Commits**](https://www.conventionalcommits.org/en/v1.0.0/), aby się móc później łatwiej połapać.
-
-**Format**
-
-```
-<type>(opcjonalny scope): opis w czasie teraźniejszym
-```
-
-**Typy commitów**
-
-- `feat:` - nowa funkcjonalność
-- `fix:` - naprawa błędu
-- `docs:` - dokumentacja
-- `refactor:` - poprawa struktury kodu
-- `test:` - testy
-- `chore:` - zmiany w konfiguracji, dependency itp.
-
-**Przykłady**
+Use **Python 3.13** and pip. The default local database is SQLite. Production uses PostgreSQL.
 
 ```bash
-   feat(auth): add USOS SSO login
-   fix(quizzes): correct question ordering
-   docs: update README with backend setup
+git clone https://github.com/Solvro/backend-testownik.git
+cd backend-testownik
+python -m venv .venv
 ```
+
+Activate the environment with `source .venv/bin/activate` on macOS and Linux, or `.\.venv\Scripts\Activate.ps1` in PowerShell.
+
+```bash
+python -m pip install -r requirements.txt
+cp .env.example .env
+```
+
+In `.env`, set local values for `JWT_SECRET` and `INTERNAL_API_KEY`. Use the same values in the [web app](https://github.com/Solvro/web-testownik). USOS login also requires `USOS_CONSUMER_KEY` and `USOS_CONSUMER_SECRET`.
+
+```bash
+python manage.py migrate
+python manage.py runserver
+```
+
+Check the [server status](http://localhost:8000/api/status/) or open [Swagger UI](http://localhost:8000/api/swagger/).
+
+## <img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/book-open.svg" alt=""> Background tasks
+
+Profile pictures and quizzes generated from PDFs are processed as background tasks. With `DEBUG=True`, Django runs them immediately, inside the request. With `DEBUG=False`, run the task queue worker in a separate terminal.
+
+```bash
+python manage.py db_worker --backend background --queue-name '*'
+```
+
+To watch the progress of quiz generation locally, set `BACKGROUND_TASKS_INLINE=False` and run the worker.
+
+A worker runs one task at a time and a quiz can take a few minutes. In production, give quizzes their own worker with `--queue-name ai`, and run the other one with `--queue-name images`.
+
+## <img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/list-checks.svg" alt=""> Useful commands
+
+| Task                                                                             | Command                                  |
+| -------------------------------------------------------------------------------- | ---------------------------------------- |
+| Apply migrations                                                                 | `python manage.py migrate`               |
+| Create an admin account                                                          | `python manage.py createsuperuser`       |
+| Run the tests                                                                    | `python manage.py test`                  |
+| Download the latest [email template](https://github.com/Solvro/emails-testownik) | `python manage.py update_email_template` |
+
+## <img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/git-pull-request.svg" alt=""> Contributing
+
+Install the development tools and set up pre-commit. Ruff will check and format the code on every commit.
+
+```bash
+python -m pip install -r requirements-dev.txt
+pre-commit install
+pre-commit run --all-files
+```
+
+1. [Report an API or database problem](https://github.com/Solvro/backend-testownik/issues/new). If you're not sure where the problem is, [start with the web app](https://github.com/Solvro/web-testownik/issues/new/choose).
+2. If you don't have write access, create a fork. Name your branch `type/number-description`, e.g. `fix/87-token-refresh`.
+3. Follow [Conventional Commits](https://www.conventionalcommits.org/), e.g. `fix(auth): refresh expired tokens`. Run the tests and explain in the pull request how to verify the change.
+
+<details>
+<summary>Branch names and commit format</summary>
+
+Use the prefixes `feat/`, `fix/`, `hotfix/`, `design/`, `refactor/`, `test/` or `docs/`. For example, a branch for USOS login could be `feat/123-usos-login`.
+
+Commit messages follow the format `type(scope): description`. The scope is optional. The most common types are `feat`, `fix`, `docs`, `refactor`, `test` and `chore`.
+
+</details>
+
 ---
 
-## 🐞 Zgłaszanie problemów, pomysłów i pytań
+<p align="center">
+  <a href="https://github.com/Solvro/web-testownik">Web</a> ·
+  <a href="https://github.com/Solvro/mobile-testownik">Mobile</a> ·
+  <strong>Backend</strong> ·
+  <a href="https://github.com/Solvro/emails-testownik">Emails</a> ·
+  <a href="https://github.com/Solvro/pm-testownik">Project Management</a>
+</p>
 
-Niepewny czego dotyczy temat? Zgłoś go najpierw na [frontendzie](https://github.com/Solvro/web-testownik/issues/new).
-
-Jeśli jesteś dość pewien, że sprawa dotyczy **wyłącznie backendu**
-(API, baza danych, logika serwera), wtedy wrzuć zgłoszenie na [backendzie](https://github.com/Solvro/backend-testownik/issues/new).
-
----
-
-## 📬 Kontakt
-
-- **Email:** [testownik@solvro.pl](mailto:testownik@solvro.pl)
-- **Organizacja:** [KN Solvro](https://github.com/Solvro)
-- **Strona:** [testownik.solvro.pl](https://testownik.solvro.pl)
-
----
-
-<div align="center">
-
-Stworzone z ❤️ przez [KN Solvro](https://github.com/Solvro) dla studentów Politechniki Wrocławskiej
-
-⭐ Jeśli projekt Ci się podoba, zostaw gwiazdkę!
-
-</div>
+<p align="center">
+  <a href="https://solvro.pwr.edu.pl/"><img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/powered-by-solvro.svg" alt="Powered by KN Solvro"></a><br>
+  Wrocław University of Science and Technology · <a href="mailto:testownik@solvro.pl">testownik@solvro.pl</a>
+</p>
