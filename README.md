@@ -1,10 +1,10 @@
-<!-- README template: Solvro/web-testownik/docs/readme/template.md -->
+<!-- README template: Solvro/pm-testownik/docs/readme/template.md -->
 
 <p align="center">
   <a href="https://testownik.solvro.pl">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Solvro/web-testownik/dev/apps/web/src/assets/logo-full-dark.svg">
-      <img src="https://raw.githubusercontent.com/Solvro/web-testownik/dev/apps/web/src/assets/logo-full.svg" width="285" alt="Testownik">
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/logo-full-dark.svg">
+      <img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/logo-full.svg" width="285" alt="Testownik">
     </picture>
   </a>
 </p>
@@ -19,7 +19,7 @@
   <a href="https://github.com/Solvro/backend-testownik/issues/new">Report a problem</a>
 </p>
 
-## <img src="./docs/readme/terminal.svg" alt=""> Local setup
+## <img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/terminal.svg" alt=""> Local setup
 
 Use **Python 3.13** and pip. The default local database is SQLite. Production uses PostgreSQL.
 
@@ -45,7 +45,7 @@ python manage.py runserver
 
 Check the [server status](http://localhost:8000/api/status/) or open [Swagger UI](http://localhost:8000/api/swagger/).
 
-## <img src="./docs/readme/book-open.svg" alt=""> Profile picture processing
+## <img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/book-open.svg" alt=""> Profile picture processing
 
 With `DEBUG=True`, Django processes pictures immediately. With `DEBUG=False`, run the task queue worker in a separate terminal.
 
@@ -53,7 +53,7 @@ With `DEBUG=True`, Django processes pictures immediately. With `DEBUG=False`, ru
 python manage.py db_worker --backend background --queue-name '*'
 ```
 
-## <img src="./docs/readme/list-checks.svg" alt=""> Useful commands
+## <img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/list-checks.svg" alt=""> Useful commands
 
 | Task                                                                             | Command                                  |
 | -------------------------------------------------------------------------------- | ---------------------------------------- |
@@ -62,7 +62,7 @@ python manage.py db_worker --backend background --queue-name '*'
 | Run the tests                                                                    | `python manage.py test`                  |
 | Download the latest [email template](https://github.com/Solvro/emails-testownik) | `python manage.py update_email_template` |
 
-## <img src="./docs/readme/git-pull-request.svg" alt=""> Contributing
+## <img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/git-pull-request.svg" alt=""> Contributing
 
 Install the development tools and set up pre-commit. Ruff will check and format the code on every commit.
 
@@ -96,6 +96,6 @@ Commit messages follow the format `type(scope): description`. The scope is optio
 </p>
 
 <p align="center">
-  <a href="https://solvro.pwr.edu.pl/"><img src="./docs/readme/powered-by-solvro.svg" alt="Powered by KN Solvro"></a><br>
+  <a href="https://solvro.pwr.edu.pl/"><img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/powered-by-solvro.svg" alt="Powered by KN Solvro"></a><br>
   Wrocław University of Science and Technology · <a href="mailto:testownik@solvro.pl">testownik@solvro.pl</a>
 </p>
