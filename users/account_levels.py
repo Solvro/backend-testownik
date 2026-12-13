@@ -9,7 +9,14 @@ from django.db import IntegrityError, transaction
 from django.db.models import Case, CharField, Exists, IntegerField, OuterRef, Prefetch, Q, QuerySet, Value, When
 from django.utils import timezone
 
-from users.models import AccountLevel, AccountLevelGrant, AccountLevelGrantSource, AccountType, User
+from users.models import (
+    ACCOUNT_LEVEL_CACHE_ATTRS,
+    AccountLevel,
+    AccountLevelGrant,
+    AccountLevelGrantSource,
+    AccountType,
+    User,
+)
 
 LEVEL_ORDER: dict[AccountLevel, int] = {
     AccountLevel.BASIC: 0,
@@ -19,12 +26,18 @@ LEVEL_ORDER: dict[AccountLevel, int] = {
 
 MAX_DURATION_MONTHS = 120
 MAX_DURATION_DAYS = 3650
+MAX_REASON_LENGTH = 500
+
+
+def clear_account_level_cache(user: User) -> None:
+    for attr in ACCOUNT_LEVEL_CACHE_ATTRS:
+        if hasattr(user, attr):
+            delattr(user, attr)
 
 
 @dataclass(frozen=True)
 class AccountLevelState:
     effective_level: AccountLevel
-    permanent_level: AccountLevel
     expires_at: datetime | None
     next_level: AccountLevel | None
 
@@ -43,10 +56,14 @@ def add_calendar_months(dt: datetime, months: int) -> datetime:
     return target_local.astimezone(UTC)
 
 
-def _highest_level_at(permanent_level: AccountLevel, grants: list[AccountLevelGrant], moment: datetime) -> AccountLevel:
-    best = permanent_level
+def _highest_level_at(grants: list[AccountLevelGrant], moment: datetime) -> AccountLevel:
+    best = AccountLevel.BASIC
     for grant in grants:
-        if grant.starts_at <= moment and (grant.expires_at is None or grant.expires_at > moment):
+        if (
+            grant.revoked_at is None
+            and grant.starts_at <= moment
+            and (grant.expires_at is None or grant.expires_at > moment)
+        ):
             grant_level = AccountLevel(grant.level)
             if LEVEL_ORDER[grant_level] > LEVEL_ORDER[best]:
                 best = grant_level
@@ -59,26 +76,29 @@ def get_account_level_state(user: User, *, at: datetime | None = None) -> Accoun
     if timezone.is_naive(at):
         raise ValidationError({"at": "at must include a timezone."})
 
-    permanent_level = AccountLevel(user.account_level)
     if user._state.adding:
-        return AccountLevelState(permanent_level, permanent_level, None, None)
+        return AccountLevelState(AccountLevel.BASIC, None, None)
 
     if use_cache:
         cached_entry = getattr(user, "_account_level_state_cache", None)
         if cached_entry is not None:
             cached_state, valid_until = cached_entry
-            if cached_state.permanent_level == permanent_level and (valid_until is None or at < valid_until):
+            if valid_until is None or at < valid_until:
                 return cached_state
 
-    grants = list(user.account_level_grants.filter(Q(expires_at__isnull=True) | Q(expires_at__gt=at)))
-    effective_level = _highest_level_at(permanent_level, grants, at)
+    grants = list(
+        user.account_level_grants.filter(revoked_at__isnull=True).filter(
+            Q(expires_at__isnull=True) | Q(expires_at__gt=at)
+        )
+    )
+    effective_level = _highest_level_at(grants, at)
     expiry_times = {grant.expires_at for grant in grants if grant.expires_at is not None}
 
-    state = AccountLevelState(effective_level, permanent_level, None, None)
+    state = AccountLevelState(effective_level, None, None)
     for expires_at in sorted(expiry_times):
-        next_level = _highest_level_at(permanent_level, grants, expires_at)
+        next_level = _highest_level_at(grants, expires_at)
         if LEVEL_ORDER[next_level] < LEVEL_ORDER[effective_level]:
-            state = AccountLevelState(effective_level, permanent_level, expires_at, next_level)
+            state = AccountLevelState(effective_level, expires_at, next_level)
             break
 
     if use_cache:
@@ -98,7 +118,9 @@ def annotate_effective_account_level(
     if timezone.is_naive(at):
         raise ValidationError({"at": "at must include a timezone."})
 
-    active_window = Q(starts_at__lte=at) & (Q(expires_at__isnull=True) | Q(expires_at__gt=at))
+    active_window = (
+        Q(revoked_at__isnull=True) & Q(starts_at__lte=at) & (Q(expires_at__isnull=True) | Q(expires_at__gt=at))
+    )
     has_active_gold = Exists(
         AccountLevelGrant.objects.filter(active_window, user_id=OuterRef("pk"), level=AccountLevel.GOLD)
     )
@@ -111,20 +133,14 @@ def annotate_effective_account_level(
         _has_active_silver=has_active_silver,
     ).annotate(
         _effective_account_level=Case(
-            When(Q(account_level=AccountLevel.GOLD) | Q(_has_active_gold=True), then=Value(AccountLevel.GOLD)),
-            When(Q(account_level=AccountLevel.SILVER) | Q(_has_active_silver=True), then=Value(AccountLevel.SILVER)),
+            When(_has_active_gold=True, then=Value(AccountLevel.GOLD)),
+            When(_has_active_silver=True, then=Value(AccountLevel.SILVER)),
             default=Value(AccountLevel.BASIC),
             output_field=CharField(),
         ),
         _effective_account_level_rank=Case(
-            When(
-                Q(account_level=AccountLevel.GOLD) | Q(_has_active_gold=True),
-                then=Value(LEVEL_ORDER[AccountLevel.GOLD]),
-            ),
-            When(
-                Q(account_level=AccountLevel.SILVER) | Q(_has_active_silver=True),
-                then=Value(LEVEL_ORDER[AccountLevel.SILVER]),
-            ),
+            When(_has_active_gold=True, then=Value(LEVEL_ORDER[AccountLevel.GOLD])),
+            When(_has_active_silver=True, then=Value(LEVEL_ORDER[AccountLevel.SILVER])),
             default=Value(LEVEL_ORDER[AccountLevel.BASIC]),
             output_field=IntegerField(),
         ),
@@ -137,7 +153,7 @@ def active_grants_prefetch(relation: str = "", *, at: datetime | None = None) ->
         raise ValidationError({"at": "at must include a timezone."})
 
     lookup = f"{relation}__account_level_grants" if relation else "account_level_grants"
-    active_qs = AccountLevelGrant.objects.filter(starts_at__lte=at).filter(
+    active_qs = AccountLevelGrant.objects.filter(revoked_at__isnull=True, starts_at__lte=at).filter(
         Q(expires_at__isnull=True) | Q(expires_at__gt=at)
     )
     return Prefetch(lookup, queryset=active_qs, to_attr="_active_account_level_grants")
@@ -150,8 +166,10 @@ def get_effective_account_level(user: User, *, at: datetime | None = None) -> Ac
             return AccountLevel(annotated)
         prefetched = getattr(user, "_active_account_level_grants", None)
         if prefetched is not None:
-            best = AccountLevel(user.account_level)
+            best = AccountLevel.BASIC
             for grant in prefetched:
+                if grant.revoked_at is not None:
+                    continue
                 grant_level = AccountLevel(grant.level)
                 if LEVEL_ORDER[grant_level] > LEVEL_ORDER[best]:
                     best = grant_level
@@ -225,6 +243,8 @@ def _get_existing_grant(
 
     existing = AccountLevelGrant.objects.filter(source=source, source_ref=source_ref).first()
     if existing is not None:
+        if existing.revoked_at is not None:
+            raise ValidationError({"source_ref": "This source_ref belongs to a revoked grant."})
         if existing.user_id != user.id:
             raise ValidationError({"source_ref": "This source_ref is already used for another user."})
         if existing.level != level:
@@ -293,6 +313,7 @@ def grant_account_level(
     }
     existing = _get_existing_grant(user, grant_level, grant_source, normalized_ref, **idempotency_options)
     if existing is not None:
+        clear_account_level_cache(user)
         return existing
 
     computed_expiry = _calculate_expiry(
@@ -318,10 +339,47 @@ def grant_account_level(
     except IntegrityError:
         existing = _get_existing_grant(user, grant_level, grant_source, normalized_ref, **idempotency_options)
         if existing is not None:
+            clear_account_level_cache(user)
             return existing
         raise
 
-    for attr in ("_account_level_state_cache", "_active_account_level_grants", "_effective_account_level"):
-        if hasattr(user, attr):
-            delattr(user, attr)
+    clear_account_level_cache(user)
+    return grant
+
+
+def revoke_account_level_grant(
+    grant: AccountLevelGrant,
+    *,
+    revoked_by: User | None = None,
+    reason: str = "",
+    user: User | None = None,
+) -> AccountLevelGrant:
+    """Revoke an active or scheduled account level grant early."""
+    cleaned_reason = (reason or "").strip()
+    if len(cleaned_reason) > MAX_REASON_LENGTH:
+        raise ValidationError({"reason": f"Ensure this value has at most {MAX_REASON_LENGTH} characters."})
+
+    now = timezone.now()
+    with transaction.atomic():
+        locked_grant = AccountLevelGrant.objects.select_for_update().get(pk=grant.pk)
+        if locked_grant.revoked_at is not None:
+            raise ValidationError({"grant": "This account level grant has already been revoked."})
+        if locked_grant.expires_at is not None and locked_grant.expires_at <= now:
+            raise ValidationError({"grant": "Expired account level grants cannot be revoked."})
+
+        locked_grant.revoked_at = now
+        locked_grant.revoked_by = revoked_by
+        locked_grant.revoked_reason = cleaned_reason
+        locked_grant.save(update_fields=["revoked_at", "revoked_by", "revoked_reason"])
+
+    grant.revoked_at = locked_grant.revoked_at
+    grant.revoked_by = revoked_by
+    grant.revoked_by_id = locked_grant.revoked_by_id
+    grant.revoked_reason = locked_grant.revoked_reason
+
+    if user is not None:
+        clear_account_level_cache(user)
+    cached_user = grant._state.fields_cache.get("user")
+    if cached_user is not None and cached_user is not user:
+        clear_account_level_cache(cached_user)
     return grant

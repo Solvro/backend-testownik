@@ -13,4 +13,9 @@ SPECTACULAR_SETTINGS = {
     },
     "SERVE_PUBLIC": True,
     "SERVE_PERMISSIONS": ["rest_framework.permissions.AllowAny"],
+    "ENUM_NAME_OVERRIDES": {
+        "AccountLevelEnum": "users.models.AccountLevel.choices",
+        "AccountLevelGrantSourceEnum": "users.models.AccountLevelGrantSource.choices",
+        "SourceEnum": "quizzes.models.QuizVersionSource.choices",
+    },
 }

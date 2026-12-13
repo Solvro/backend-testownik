@@ -6,6 +6,7 @@ from django.utils import timezone
 from rest_framework_simplejwt.tokens import AccessToken
 
 from ai.models import AIModel
+from users.account_levels import revoke_account_level_grant
 from users.models import AccountLevel, AccountLevelGrant, AccountLevelGrantSource, User, UserSettings
 from users.serializers import (
     PublicUserSerializer,
@@ -17,7 +18,7 @@ from users.serializers import (
 
 class EffectiveAccountLevelSerializerTests(TestCase):
     def setUp(self):
-        self.user = User.objects.create(email="effective-level@example.com", account_level=AccountLevel.BASIC)
+        self.user = User.objects.create(email="effective-level@example.com")
         self.settings = UserSettings.objects.create(user=self.user)
         self.gold_model = AIModel.objects.create(
             model="gold-only-model",
@@ -104,3 +105,20 @@ class EffectiveAccountLevelSerializerTests(TestCase):
         data = PublicUserSerializer(self.user).data
 
         self.assertEqual(data["account_level"], AccountLevel.GOLD)
+
+    def test_revoking_gold_grant_reverts_ai_model_jwt_and_public_profile(self):
+        grant = self.grant_gold(timezone.now() + timedelta(days=1))
+        self.assertEqual(PublicUserSerializer(self.user).data["account_level"], AccountLevel.GOLD)
+
+        revoke_account_level_grant(grant, user=self.user, reason="Revoked")
+
+        self.assertEqual(PublicUserSerializer(self.user).data["account_level"], AccountLevel.BASIC)
+        self.assertEqual(UserTokenObtainPairSerializer.get_token(self.user)["account_level"], AccountLevel.BASIC)
+        serializer = UserSettingsSerializer(
+            self.settings,
+            data={"default_ai_model": self.gold_model.model},
+            partial=True,
+            context=self.request_context,
+        )
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("default_ai_model", serializer.errors)

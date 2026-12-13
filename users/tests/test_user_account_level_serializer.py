@@ -25,17 +25,49 @@ class UserAccountLevelSerializerTests(TestCase):
 
         self.assertEqual(data["account_level"], AccountLevel.SILVER)
         self.assertEqual(data["account_level_details"]["effective_level"], AccountLevel.SILVER.value)
-        self.assertEqual(data["account_level_details"]["permanent_level"], AccountLevel.BASIC.value)
+        self.assertNotIn("permanent_level", data["account_level_details"])
         self.assertEqual(data["account_level_details"]["next_level"], AccountLevel.BASIC.value)
         serialized_expiry = data["account_level_details"]["expires_at"]
         self.assertEqual(datetime.fromisoformat(serialized_expiry.replace("Z", "+00:00")), expires_at)
 
-    def test_permanent_level_and_indefinite_grant_have_no_expiry(self):
-        self.user.account_level = AccountLevel.GOLD
-        self.user.save(update_fields=["account_level"])
+    def test_indefinite_grant_has_no_expiry(self):
+        AccountLevelGrant.objects.create(
+            user=self.user,
+            level=AccountLevel.GOLD,
+            source=AccountLevelGrantSource.ADMIN,
+            starts_at=timezone.now() - timedelta(minutes=1),
+            expires_at=None,
+        )
 
         data = UserSerializer(self.user).data
 
         self.assertEqual(data["account_level"], AccountLevel.GOLD)
+        self.assertEqual(data["account_level_details"]["effective_level"], AccountLevel.GOLD.value)
         self.assertIsNone(data["account_level_details"]["expires_at"])
         self.assertIsNone(data["account_level_details"]["next_level"])
+
+    def test_indefinite_silver_with_temporary_gold_reports_silver_as_next_level(self):
+        now = timezone.now()
+        gold_expiry = now + timedelta(days=7)
+        AccountLevelGrant.objects.create(
+            user=self.user,
+            level=AccountLevel.SILVER,
+            source=AccountLevelGrantSource.ADMIN,
+            starts_at=now - timedelta(days=1),
+            expires_at=None,
+        )
+        AccountLevelGrant.objects.create(
+            user=self.user,
+            level=AccountLevel.GOLD,
+            source=AccountLevelGrantSource.REWARD,
+            starts_at=now - timedelta(minutes=1),
+            expires_at=gold_expiry,
+        )
+
+        data = UserSerializer(self.user).data
+
+        self.assertEqual(data["account_level"], AccountLevel.GOLD)
+        self.assertEqual(data["account_level_details"]["effective_level"], AccountLevel.GOLD.value)
+        self.assertEqual(data["account_level_details"]["next_level"], AccountLevel.SILVER.value)
+        serialized_expiry = data["account_level_details"]["expires_at"]
+        self.assertEqual(datetime.fromisoformat(serialized_expiry.replace("Z", "+00:00")), gold_expiry)

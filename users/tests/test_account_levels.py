@@ -6,13 +6,21 @@ from django.core.exceptions import ValidationError
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from users.account_levels import add_calendar_months, get_account_level_state, grant_account_level
+from users.account_levels import (
+    active_grants_prefetch,
+    add_calendar_months,
+    annotate_effective_account_level,
+    get_account_level_state,
+    get_effective_account_level,
+    grant_account_level,
+    revoke_account_level_grant,
+)
 from users.models import AccountLevel, AccountLevelGrant, AccountLevelGrantSource, AccountType, User
 
 
 class AccountLevelStateTests(TestCase):
     def setUp(self):
-        self.user = User.objects.create(email="levels@example.com", account_level=AccountLevel.BASIC)
+        self.user = User.objects.create(email="levels@example.com")
         self.now = timezone.now()
 
     def _grant(self, level, *, starts_at=None, expires_at=None):
@@ -145,9 +153,8 @@ class AccountLevelStateTests(TestCase):
         self.assertEqual(state.expires_at, final_expiry)
         self.assertEqual(state.next_level, AccountLevel.BASIC)
 
-    def test_permanent_higher_level_has_no_expiry(self):
-        self.user.account_level = AccountLevel.GOLD
-        self.user.save(update_fields=["account_level"])
+    def test_indefinite_higher_grant_has_no_expiry(self):
+        self._grant(AccountLevel.GOLD, expires_at=None)
         self._grant(AccountLevel.SILVER, expires_at=self.now + timedelta(days=1))
 
         state = get_account_level_state(self.user, at=self.now)
@@ -183,6 +190,51 @@ class AccountLevelStateTests(TestCase):
 
         self.assertEqual(before_start.effective_level, AccountLevel.BASIC)
         self.assertEqual(at_start.effective_level, AccountLevel.GOLD)
+
+    def test_refresh_from_db_clears_cached_prefetched_and_annotated_levels(self):
+        grant = self._grant(AccountLevel.GOLD, expires_at=None)
+
+        # Cached state
+        self.assertEqual(get_effective_account_level(self.user), AccountLevel.GOLD)
+        AccountLevelGrant.objects.filter(pk=grant.pk).update(revoked_at=timezone.now())
+        self.user.refresh_from_db()
+        self.assertEqual(get_effective_account_level(self.user), AccountLevel.BASIC)
+
+        # Annotated and prefetched attributes
+        active_grant = self._grant(AccountLevel.SILVER, expires_at=None)
+        annotated_user = annotate_effective_account_level(User.objects.filter(pk=self.user.pk)).get()
+        prefetched_user = User.objects.prefetch_related(active_grants_prefetch()).get(pk=self.user.pk)
+        self.assertEqual(get_effective_account_level(annotated_user), AccountLevel.SILVER)
+        self.assertEqual(get_effective_account_level(prefetched_user), AccountLevel.SILVER)
+
+        AccountLevelGrant.objects.filter(pk=active_grant.pk).update(revoked_at=timezone.now())
+        annotated_user.refresh_from_db()
+        prefetched_user.refresh_from_db()
+        self.assertEqual(get_effective_account_level(annotated_user), AccountLevel.BASIC)
+        self.assertEqual(get_effective_account_level(prefetched_user), AccountLevel.BASIC)
+
+    def test_loading_deferred_field_preserves_prefetched_grants(self):
+        self._grant(AccountLevel.GOLD, expires_at=None)
+        user = User.objects.defer("first_name").prefetch_related(active_grants_prefetch()).get(pk=self.user.pk)
+
+        _ = user.first_name
+
+        self.assertTrue(hasattr(user, "_active_account_level_grants"))
+        self.assertEqual(get_effective_account_level(user), AccountLevel.GOLD)
+
+    def test_revoked_grants_are_ignored_in_state_annotation_and_prefetch(self):
+        admin = User.objects.create(email="revoker@example.com")
+        grant = self._grant(AccountLevel.GOLD, expires_at=self.now + timedelta(days=5))
+        self._grant(AccountLevel.SILVER, expires_at=self.now + timedelta(days=10))
+
+        self.assertEqual(get_effective_account_level(self.user), AccountLevel.GOLD)
+        revoke_account_level_grant(grant, revoked_by=admin, reason="Mistake", user=self.user)
+
+        self.assertEqual(get_effective_account_level(self.user), AccountLevel.SILVER)
+        annotated = annotate_effective_account_level(User.objects.filter(pk=self.user.pk)).get()
+        self.assertEqual(get_effective_account_level(annotated), AccountLevel.SILVER)
+        prefetched = User.objects.prefetch_related(active_grants_prefetch()).get(pk=self.user.pk)
+        self.assertEqual(get_effective_account_level(prefetched), AccountLevel.SILVER)
 
 
 class AccountLevelGrantServiceTests(TestCase):
@@ -390,3 +442,103 @@ class AccountLevelGrantServiceTests(TestCase):
             grant_account_level(guest, AccountLevel.SILVER, AccountLevelGrantSource.ADMIN, indefinite=True)
         with self.assertRaises(ValidationError):
             grant_account_level(self.user, AccountLevel.BASIC, AccountLevelGrantSource.ADMIN, indefinite=True)
+
+    def test_idempotent_grant_return_clears_stale_user_cache(self):
+        stale_user = User.objects.get(pk=self.user.pk)
+        self.assertEqual(get_effective_account_level(stale_user), AccountLevel.BASIC)
+
+        grant_account_level(
+            self.user,
+            AccountLevel.GOLD,
+            AccountLevelGrantSource.REWARD,
+            indefinite=True,
+            source_ref="cached-retry-ref",
+        )
+        grant_account_level(
+            stale_user,
+            AccountLevel.GOLD,
+            AccountLevelGrantSource.REWARD,
+            indefinite=True,
+            source_ref="cached-retry-ref",
+        )
+
+        self.assertEqual(get_effective_account_level(stale_user), AccountLevel.GOLD)
+
+    def test_retrying_revoked_source_ref_is_rejected(self):
+        grant = grant_account_level(
+            self.user,
+            AccountLevel.GOLD,
+            AccountLevelGrantSource.ADMIN,
+            indefinite=True,
+            source_ref="revoked-retry-ref",
+        )
+        revoke_account_level_grant(grant, reason="Mistake")
+
+        with self.assertRaises(ValidationError) as error:
+            grant_account_level(
+                self.user,
+                AccountLevel.GOLD,
+                AccountLevelGrantSource.ADMIN,
+                indefinite=True,
+                source_ref="revoked-retry-ref",
+            )
+        self.assertIn("source_ref", error.exception.message_dict)
+
+    def test_revoke_account_level_grant_updates_fields_and_clears_cache(self):
+        admin = User.objects.create(email="admin-revoke@example.com")
+        grant = grant_account_level(
+            self.user,
+            AccountLevel.GOLD,
+            AccountLevelGrantSource.ADMIN,
+            indefinite=True,
+        )
+        self.assertEqual(get_effective_account_level(self.user), AccountLevel.GOLD)
+
+        revoked = revoke_account_level_grant(grant, revoked_by=admin, reason="  Granted by mistake  ")
+
+        self.assertIsNotNone(revoked.revoked_at)
+        self.assertEqual(revoked.revoked_by, admin)
+        self.assertEqual(revoked.revoked_reason, "Granted by mistake")
+        self.assertEqual(get_effective_account_level(self.user), AccountLevel.BASIC)
+
+    def test_revoke_future_grant_succeeds(self):
+        future_start = timezone.now() + timedelta(days=5)
+        grant = grant_account_level(
+            self.user,
+            AccountLevel.SILVER,
+            AccountLevelGrantSource.REWARD,
+            starts_at=future_start,
+            duration_days=10,
+        )
+
+        revoke_account_level_grant(grant, reason="Cancelled before start")
+
+        grant.refresh_from_db()
+        self.assertIsNotNone(grant.revoked_at)
+        self.assertEqual(
+            get_account_level_state(self.user, at=future_start + timedelta(days=1)).effective_level, AccountLevel.BASIC
+        )
+
+    def test_revoke_already_revoked_or_expired_grant_is_rejected(self):
+        active_grant = grant_account_level(
+            self.user,
+            AccountLevel.SILVER,
+            AccountLevelGrantSource.ADMIN,
+            indefinite=True,
+        )
+        revoke_account_level_grant(active_grant)
+
+        with self.assertRaises(ValidationError) as error:
+            revoke_account_level_grant(active_grant)
+        self.assertIn("grant", error.exception.message_dict)
+
+        expired_grant = AccountLevelGrant.objects.create(
+            user=self.user,
+            level=AccountLevel.SILVER,
+            source=AccountLevelGrantSource.ADMIN,
+            starts_at=timezone.now() - timedelta(days=2),
+            expires_at=timezone.now() - timedelta(days=1),
+        )
+        with self.assertRaises(ValidationError) as error:
+            revoke_account_level_grant(expired_grant)
+        self.assertIn("grant", error.exception.message_dict)

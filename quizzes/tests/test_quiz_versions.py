@@ -16,7 +16,8 @@ from rest_framework.test import APITestCase
 from quizzes.models import Answer, Question, QuestionType, Quiz, QuizVersion, QuizVersionSource
 from quizzes.services.history import decode_snapshot, restore_payload
 from uploads.models import UploadedImage
-from users.models import User
+from users.account_levels import grant_account_level
+from users.models import AccountLevel, AccountLevelGrantSource, User
 
 
 def _answer(text, correct=False, order=1, answer_id=None):
@@ -475,3 +476,32 @@ class QuizVersionTestCase(QuizHistoryTestCase):
         question = restore_payload(snapshot)["questions"][0]
         self.assertIsNone(question["image_upload"])
         self.assertEqual(question["image_url"], "https://example.com/zapas.png")
+
+
+class QuizVersionAuthorAccountLevelPrefetchTests(QuizHistoryTestCase):
+    def test_versions_endpoint_prefetches_author_account_level_grants(self):
+        quiz = Quiz.objects.create(title="Prefetch quiz", creator=self.user, folder=self.user.root_folder)
+        authors = [User.objects.create_user(email=f"version-author-{index}@example.com") for index in range(6)]
+        for author in authors[:3]:
+            grant_account_level(author, AccountLevel.GOLD, AccountLevelGrantSource.REWARD, duration_days=7)
+        for index, author in enumerate(authors, start=1):
+            QuizVersion.objects.create(
+                quiz=quiz,
+                version=index,
+                author=author,
+                source=QuizVersionSource.EDITOR,
+                title=f"v{index}",
+                snapshot=b"x",
+            )
+
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get(reverse("quiz-versions", args=[quiz.id]))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        grant_queries = [query for query in queries if "users_accountlevelgrant" in query["sql"].lower()]
+        self.assertEqual(len(grant_queries), 1)
+        levels_by_author = {row["author"]["id"]: row["author"]["account_level"] for row in response.data}
+        for author in authors[:3]:
+            self.assertEqual(levels_by_author[str(author.pk)], AccountLevel.GOLD)
+        for author in authors[3:]:
+            self.assertEqual(levels_by_author[str(author.pk)], AccountLevel.BASIC)

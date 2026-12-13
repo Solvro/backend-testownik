@@ -11,10 +11,14 @@ from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from ..account_levels import grant_account_level
+from ..account_levels import grant_account_level, revoke_account_level_grant
 from ..models import AccountLevelGrant, AccountLevelGrantSource, User
 from ..permissions import CanManageAccountLevels
-from ..serializers import AccountLevelGrantCreateSerializer, AccountLevelGrantSerializer
+from ..serializers import (
+    AccountLevelGrantCreateSerializer,
+    AccountLevelGrantRevokeSerializer,
+    AccountLevelGrantSerializer,
+)
 from .utils import is_safe_redirect_url
 
 logger = logging.getLogger(__name__)
@@ -73,7 +77,7 @@ class UserAccountLevelGrantViewSet(mixins.ListModelMixin, mixins.CreateModelMixi
         get_object_or_404(User, pk=self.kwargs["user_pk"])
         return (
             AccountLevelGrant.objects.filter(user_id=self.kwargs["user_pk"])
-            .select_related("created_by")
+            .select_related("created_by", "revoked_by")
             .order_by("-created_at")
         )
 
@@ -126,8 +130,36 @@ class AccountLevelGrantViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSe
         if getattr(self, "swagger_fake_view", False):
             return AccountLevelGrant.objects.none()
         get_object_or_404(User, pk=self.kwargs["user_pk"])
-        return AccountLevelGrant.objects.filter(user_id=self.kwargs["user_pk"]).select_related("created_by")
+        return AccountLevelGrant.objects.filter(user_id=self.kwargs["user_pk"]).select_related(
+            "created_by", "revoked_by"
+        )
 
     @extend_schema(summary="Get account level grant details")
     def retrieve(self, request, *args, **kwargs):
         return super().retrieve(request, *args, **kwargs)
+
+    @extend_schema(
+        summary="Revoke an account level grant early",
+        description=(
+            "Revoke an active or scheduled account level grant immediately. The grant record is kept "
+            "for audit history with `revoked_at`, `revoked_by`, and optional `revoked_reason`. "
+            "Already revoked or expired grants cannot be revoked."
+        ),
+        request=AccountLevelGrantRevokeSerializer,
+        responses={200: AccountLevelGrantSerializer},
+    )
+    def revoke(self, request, *args, **kwargs):
+        grant = self.get_object()
+        serializer = AccountLevelGrantRevokeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            revoke_account_level_grant(
+                grant,
+                revoked_by=request.user,
+                reason=serializer.validated_data.get("reason", ""),
+            )
+        except DjangoValidationError as exc:
+            detail = exc.message_dict if hasattr(exc, "message_dict") else {"non_field_errors": exc.messages}
+            raise DRFValidationError(detail) from exc
+        return Response(AccountLevelGrantSerializer(grant).data, status=200)
