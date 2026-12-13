@@ -1,11 +1,14 @@
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
+from drf_spectacular.generators import SchemaGenerator
 from rest_framework import status
 from rest_framework.test import APIClient
 
 from quizzes.models import Comment, Folder, Question, Quiz
 
 User = get_user_model()
+
+COMMENT_CONTENT_MAX_LENGTH = 2000
 
 
 class CommentViewSetTestCase(TestCase):
@@ -184,3 +187,57 @@ class CommentViewSetTestCase(TestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(response.data["type"], "validation_error")
         self.assertIn("question", [e.get("attr") for e in response.data.get("errors", [])])
+
+    # Content length limit
+    def test_create_comment_over_max_length_is_rejected(self):
+        content = "a" * (COMMENT_CONTENT_MAX_LENGTH + 1)
+        response = self.client.post("/api/comments/", {"content": content, "quiz": self.quiz.id})
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data["type"], "validation_error")
+        self.assertIn("content", [e.get("attr") for e in response.data.get("errors", [])])
+        self.assertFalse(Comment.objects.filter(content=content).exists())
+
+    def test_create_comment_at_max_length(self):
+        content = "a" * COMMENT_CONTENT_MAX_LENGTH
+        response = self.client.post("/api/comments/", {"content": content, "quiz": self.quiz.id})
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["content"], content)
+
+    def test_update_comment_over_max_length_is_rejected(self):
+        response = self.client.patch(
+            f"/api/comments/{self.comment.id}/",
+            {"content": "a" * (COMMENT_CONTENT_MAX_LENGTH + 1)},
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data["type"], "validation_error")
+        self.assertIn("content", [e.get("attr") for e in response.data.get("errors", [])])
+        self.comment.refresh_from_db()
+        self.assertEqual(self.comment.content, "Test comment")
+
+    def test_update_comment_at_max_length(self):
+        content = "a" * COMMENT_CONTENT_MAX_LENGTH
+        response = self.client.patch(f"/api/comments/{self.comment.id}/", {"content": content})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["content"], content)
+
+    def test_existing_comment_over_max_length_is_not_truncated(self):
+        # Comments saved before the limit existed stay readable in full.
+        content = "a" * (COMMENT_CONTENT_MAX_LENGTH + 500)
+        long_comment = Comment.objects.create(author=self.user, content=content, quiz=self.quiz)
+
+        response = self.client.get(f"/api/comments/{long_comment.id}/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["content"], content)
+
+        response = self.client.get(f"/api/comments/?quiz={self.quiz.id}")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        contents = {item["id"]: item["content"] for item in response.data}
+        self.assertEqual(contents[str(long_comment.id)], content)
+
+
+class CommentOpenApiSchemaTests(SimpleTestCase):
+    def test_comment_content_max_length_is_in_schema(self):
+        schemas = SchemaGenerator().get_schema(request=None, public=True)["components"]["schemas"]
+
+        for name in ("Comment", "CommentRequest", "PatchedCommentRequest"):
+            self.assertEqual(schemas[name]["properties"]["content"]["maxLength"], COMMENT_CONTENT_MAX_LENGTH, name)
