@@ -831,7 +831,7 @@ class QuestionTypesTestCase(APITestCase):
 
 class GradingVectorsTestCase(SimpleTestCase):
     def test_vectors(self):
-        vectors = json.loads(Path(__file__).with_name("grading_vectors.json").read_text())
+        vectors = json.loads(Path(__file__).with_name("grading_vectors.json").read_text(encoding="utf-8"))
         for vector in vectors:
             with self.subTest(vector=vector):
                 self.assertEqual(matches_open(vector["typed"], [vector["expected"]], vector["mode"]), vector["match"])
