@@ -1,7 +1,6 @@
 from datetime import timedelta
 
 from django.db import models, transaction
-from django.utils import timezone
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
@@ -12,13 +11,13 @@ from quizzes.models import (
     Folder,
     FolderType,
     Question,
-    QuestionChangeSuggestion,
-    QuestionType,
     Quiz,
     QuizRating,
     QuizSession,
+    QuizVersion,
     SharedQuiz,
 )
+from quizzes.services.history import decode_snapshot
 from uploads.models import UploadedImage
 from users.models import StudyGroup, User, UserSettings
 from users.serializers import (
@@ -28,8 +27,53 @@ from users.serializers import (
 )
 
 
-def bump_quiz_version(quiz_id):
-    Quiz.objects.filter(id=quiz_id).update(version=models.F("version") + 1, updated_at=timezone.now())
+def quiz_with_content(pk):
+    """A quiz with its questions, answers and their images loaded, for
+    serializing without a query per image."""
+    return Quiz.objects.prefetch_related(
+        models.Prefetch("questions", queryset=Question.objects.select_related("image_upload")),
+        models.Prefetch("questions__answers", queryset=Answer.objects.select_related("image_upload")),
+    ).get(pk=pk)
+
+
+def claim_ids(model, rows):
+    """Keeps the client-generated "id" of rows about to be created, unless it
+    is repeated or another row already uses it, in which case it is dropped
+    and the row gets a new ID.
+
+    Clients create IDs for new questions and answers, so a second save, or a
+    retried one whose response was lost, updates the same rows instead of
+    deleting and recreating them. Call this after deleting replaced rows.
+    """
+    wanted = {row["id"] for row in rows if row.get("id") is not None}
+    taken = set(model.objects.filter(id__in=wanted).values_list("id", flat=True)) if wanted else set()
+    seen = set()
+    for row in rows:
+        row_id = row.pop("id", None)
+        if row_id is not None and row_id not in taken and row_id not in seen:
+            seen.add(row_id)
+            row["id"] = row_id
+
+
+class UploadedImageField(serializers.PrimaryKeyRelatedField):
+    """An uploaded image by ID. A view which already loaded the images in
+    bulk passes them as `context["uploads"]`, keyed by ID string, so nested
+    rows do not each query for theirs."""
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("queryset", UploadedImage.objects.all())
+        kwargs.setdefault("required", False)
+        kwargs.setdefault("allow_null", True)
+        super().__init__(**kwargs)
+
+    def to_internal_value(self, data):
+        uploads = self.context.get("uploads")
+        if uploads is None:
+            return super().to_internal_value(data)
+        upload = uploads.get(str(data))
+        if upload is None:
+            self.fail("does_not_exist", pk_value=data)
+        return upload
 
 
 class AnswerSerializer(serializers.ModelSerializer):
@@ -37,9 +81,7 @@ class AnswerSerializer(serializers.ModelSerializer):
 
     image_url = serializers.URLField(required=False, allow_blank=True, allow_null=True)
     image = serializers.SerializerMethodField()
-    image_upload = serializers.PrimaryKeyRelatedField(
-        queryset=UploadedImage.objects.all(), required=False, allow_null=True
-    )
+    image_upload = UploadedImageField()
     image_width = serializers.IntegerField(source="image_upload.width", read_only=True, allow_null=True)
     image_height = serializers.IntegerField(source="image_upload.height", read_only=True, allow_null=True)
 
@@ -76,9 +118,7 @@ class QuestionSerializer(serializers.ModelSerializer):
 
     image_url = serializers.URLField(required=False, allow_blank=True, allow_null=True)
     image = serializers.SerializerMethodField()
-    image_upload = serializers.PrimaryKeyRelatedField(
-        queryset=UploadedImage.objects.all(), required=False, allow_null=True
-    )
+    image_upload = UploadedImageField()
     image_width = serializers.IntegerField(source="image_upload.width", read_only=True, allow_null=True)
     image_height = serializers.IntegerField(source="image_upload.height", read_only=True, allow_null=True)
 
@@ -95,12 +135,11 @@ class QuestionSerializer(serializers.ModelSerializer):
             "image_width",
             "image_height",
             "explanation",
-            "multiple",
+            "type",
+            "open_matching",
             "answers",
             "quiz",
-            "question_type",
             "is_ai_generated",
-            "is_flashcard",
             "is_markdown_enabled",
         ]
 
@@ -126,12 +165,13 @@ class QuestionSerializer(serializers.ModelSerializer):
             quiz = validated_data["quiz"]
             max_order = quiz.questions.aggregate(models.Max("order"))["order__max"]
             validated_data["order"] = (max_order or 0) + 1
+        claim_ids(Question, [validated_data])
         question = Question.objects.create(**validated_data)
 
+        claim_ids(Answer, answers_data)
         for answer_data in answers_data:
             Answer.objects.create(question=question, **answer_data)
 
-        bump_quiz_version(question.quiz_id)
         return question
 
     @transaction.atomic
@@ -142,10 +182,13 @@ class QuestionSerializer(serializers.ModelSerializer):
         instance.text = validated_data.get("text", instance.text)
 
         instance.image_url = validated_data.get("image_url", instance.image_url)
-        instance.image_upload = validated_data.get("image_upload", instance.image_upload)
+        if "image_upload" in validated_data:
+            # Reading the current image as a default would query for it.
+            instance.image_upload = validated_data["image_upload"]
 
         instance.explanation = validated_data.get("explanation", instance.explanation)
-        instance.multiple = validated_data.get("multiple", instance.multiple)
+        instance.type = validated_data.get("type", instance.type)
+        instance.open_matching = validated_data.get("open_matching", instance.open_matching)
         instance.save()
 
         if answers_data is not None:
@@ -154,6 +197,7 @@ class QuestionSerializer(serializers.ModelSerializer):
 
             ids_to_delete = existing_ids - incoming_ids
             Answer.objects.filter(id__in=ids_to_delete).delete()
+            claim_ids(Answer, [item for item in answers_data if item.get("id") not in existing_ids])
 
             for answer_data in answers_data:
                 answer_id = answer_data.get("id", None)
@@ -171,11 +215,8 @@ class QuestionSerializer(serializers.ModelSerializer):
                     answer.is_correct = answer_data.get("is_correct", answer.is_correct)
                     answer.save()
                 else:
-                    if "id" in answer_data:
-                        del answer_data["id"]
                     Answer.objects.create(question=instance, **answer_data)
 
-        bump_quiz_version(instance.quiz_id)
         return instance
 
     @extend_schema_field(serializers.URLField(allow_null=True))
@@ -213,9 +254,10 @@ class BulkCreateQuestionsSerializer(serializers.Serializer):
         questions_to_create = []
         questions_answers_data = []
 
+        claim_ids(Question, questions_data)
+        claim_ids(Answer, [a_data for q_data in questions_data for a_data in q_data.get("answers", [])])
         for q_data in questions_data:
             answers_data = q_data.pop("answers", [])
-            q_data.pop("id", None)
             q_data.pop("quiz", None)
             max_order += 1
             q_data.setdefault("order", max_order)
@@ -227,13 +269,11 @@ class BulkCreateQuestionsSerializer(serializers.Serializer):
         all_answers = []
         for question, answers_data in zip(created_questions, questions_answers_data):
             for a_data in answers_data:
-                a_data.pop("id", None)
                 all_answers.append(Answer(question=question, **a_data))
 
         if all_answers:
             Answer.objects.bulk_create(all_answers)
 
-        bump_quiz_version(quiz.id)
         return created_questions
 
 
@@ -392,7 +432,7 @@ class QuizSerializer(serializers.ModelSerializer):
         if questions_data is not None:
             self._sync_questions(instance, questions_data)
 
-        return Quiz.objects.prefetch_related("questions__answers").get(pk=instance.pk)
+        return quiz_with_content(instance.pk)
 
     def _create_questions(self, quiz, questions_data):
         """Bulk create questions and their answers."""
@@ -402,9 +442,12 @@ class QuizSerializer(serializers.ModelSerializer):
         questions_to_create = []
         questions_answers_data = []
 
+        claim_ids(Question, questions_data)
+        claim_ids(Answer, [a_data for q_data in questions_data for a_data in q_data.get("answers", [])])
         for q_data in questions_data:
             answers_data = q_data.pop("answers", [])
-            q_data.pop("id", None)
+            # Clients echo back the question's own `quiz`; it is this quiz.
+            q_data.pop("quiz", None)
             questions_to_create.append(Question(quiz=quiz, **q_data))
             questions_answers_data.append(answers_data)
 
@@ -413,7 +456,6 @@ class QuizSerializer(serializers.ModelSerializer):
         all_answers = []
         for question, answers_data in zip(created_questions, questions_answers_data):
             for a_data in answers_data:
-                a_data.pop("id", None)
                 all_answers.append(Answer(question=question, **a_data))
 
         if all_answers:
@@ -438,9 +480,15 @@ class QuizSerializer(serializers.ModelSerializer):
 
         - Existing questions (by ID) are updated
         - Missing questions are deleted
-        - New questions (no ID or unknown ID) are created
+        - New questions are created, keeping a client-generated ID when it is free
         """
-        existing_questions = {q.id: q for q in quiz.questions.prefetch_related("answers").all()}
+        # With the images joined, comparing them below needs no query per row.
+        existing_questions = {
+            q.id: q
+            for q in quiz.questions.select_related("image_upload").prefetch_related(
+                models.Prefetch("answers", queryset=Answer.objects.select_related("image_upload"))
+            )
+        }
         existing_ids = set(existing_questions.keys())
         incoming_ids = set()
 
@@ -448,13 +496,24 @@ class QuizSerializer(serializers.ModelSerializer):
         questions_to_create = []
         answers_to_sync = []
 
-        question_fields = ["order", "text", "image_url", "image_upload", "explanation", "multiple"]
+        question_fields = [
+            "order",
+            "text",
+            "image_url",
+            "image_upload",
+            "explanation",
+            "type",
+            "open_matching",
+            "is_markdown_enabled",
+            "is_ai_generated",
+        ]
 
         for q_data in questions_data:
             answers_data = q_data.pop("answers", [])
-            question_id = q_data.pop("id", None)
+            question_id = q_data.get("id")
 
             if question_id and question_id in existing_ids:
+                q_data.pop("id")
                 question = existing_questions[question_id]
                 incoming_ids.add(question_id)
                 answers_to_sync.append((question, answers_data))
@@ -497,7 +556,7 @@ class QuizSerializer(serializers.ModelSerializer):
             return
 
         all_answers_to_update = []
-        all_answers_to_create = []
+        answers_to_create = []
         all_answer_ids_to_delete = set()
 
         answer_fields = ["order", "text", "image_url", "image_upload", "is_correct"]
@@ -508,9 +567,10 @@ class QuizSerializer(serializers.ModelSerializer):
             incoming_ids = set()
 
             for a_data in answers_data:
-                answer_id = a_data.pop("id", None)
+                answer_id = a_data.get("id")
 
                 if answer_id and answer_id in existing_ids:
+                    a_data.pop("id")
                     answer = existing_answers[answer_id]
                     incoming_ids.add(answer_id)
 
@@ -519,7 +579,7 @@ class QuizSerializer(serializers.ModelSerializer):
                             setattr(answer, attr, value)
                         all_answers_to_update.append(answer)
                 else:
-                    all_answers_to_create.append(Answer(question=question, **a_data))
+                    answers_to_create.append((question, a_data))
 
             all_answer_ids_to_delete.update(existing_ids - incoming_ids)
 
@@ -529,8 +589,10 @@ class QuizSerializer(serializers.ModelSerializer):
         if all_answers_to_update:
             Answer.objects.bulk_update(all_answers_to_update, answer_fields)
 
-        if all_answers_to_create:
-            Answer.objects.bulk_create(all_answers_to_create)
+        if answers_to_create:
+            # After the deletes, so an answer moved between questions keeps its ID.
+            claim_ids(Answer, [a_data for _, a_data in answers_to_create])
+            Answer.objects.bulk_create([Answer(question=question, **a_data) for question, a_data in answers_to_create])
 
 
 class QuizMetaDataSerializer(serializers.ModelSerializer):
@@ -888,101 +950,9 @@ class QuizRatingSerializer(serializers.ModelSerializer):
         return value
 
 
-class SuggestedAnswerSerializer(serializers.Serializer):
-    id = serializers.UUIDField(required=False)
-    order = serializers.IntegerField(required=False, min_value=0)
-    text = serializers.CharField(required=False, allow_blank=True)
-    is_correct = serializers.BooleanField(required=False)
-
-    def validate(self, data):
-        if "id" in data:
-            data["id"] = str(data["id"])
-            return data
-
-        missing_fields = [field for field in ("order", "text") if field not in data]
-        if missing_fields:
-            raise serializers.ValidationError(
-                {field: "This field is required for new answers." for field in missing_fields}
-            )
-        return data
-
-
-class QuestionChangeSuggestionPayloadSerializer(serializers.Serializer):
-    order = serializers.IntegerField(required=False, min_value=0)
-    text = serializers.CharField(required=False, allow_blank=True)
-    explanation = serializers.CharField(required=False, allow_blank=True)
-    multiple = serializers.BooleanField(required=False)
-    question_type = serializers.ChoiceField(required=False, choices=QuestionType.choices)
-    tf_answer = serializers.BooleanField(required=False, allow_null=True)
-    is_flashcard = serializers.BooleanField(required=False)
-    is_markdown_enabled = serializers.BooleanField(required=False)
-    answers = SuggestedAnswerSerializer(required=False, many=True)
-
-    def validate_answers(self, value):
-        question = self.context["question"]
-        existing_ids = {str(answer_id) for answer_id in question.answers.values_list("id", flat=True)}
-        incoming_existing_ids = set()
-
-        for answer_data in value:
-            answer_id = answer_data.get("id")
-            if not answer_id:
-                continue
-            if answer_id not in existing_ids:
-                raise serializers.ValidationError(f"Answer {answer_id} does not belong to this question.")
-            if answer_id in incoming_existing_ids:
-                raise serializers.ValidationError(f"Answer {answer_id} is duplicated.")
-            incoming_existing_ids.add(answer_id)
-
-        return value
-
-    def validate(self, data):
-        if not data:
-            raise serializers.ValidationError("Suggestion payload cannot be empty.")
-        return data
-
-
-class QuestionChangeSuggestionSerializer(serializers.ModelSerializer):
-    payload = serializers.JSONField()
-    resolved_by = PublicUserSerializer(read_only=True)
-
-    class Meta:
-        model = QuestionChangeSuggestion
-        fields = [
-            "id",
-            "payload",
-            "base_quiz_version",
-            "status",
-            "resolved_by",
-            "resolved_at",
-            "created_at",
-            "updated_at",
-        ]
-        read_only_fields = [
-            "id",
-            "base_quiz_version",
-            "status",
-            "resolved_by",
-            "resolved_at",
-            "created_at",
-            "updated_at",
-        ]
-
-    def validate_payload(self, value):
-        question = self.context.get("question")
-        if not question and self.instance:
-            question = self.instance.question
-        if not question:
-            raise serializers.ValidationError("Suggestion requires a question.")
-
-        serializer = QuestionChangeSuggestionPayloadSerializer(data=value, context={"question": question})
-        serializer.is_valid(raise_exception=True)
-        return serializer.validated_data
-
-
 class CommentSerializer(serializers.ModelSerializer):
     author = PublicUserSerializer(default=serializers.CurrentUserDefault(), read_only=True)
     is_reply = serializers.BooleanField(read_only=True)
-    suggestion = serializers.JSONField(required=False, allow_null=True)
 
     class Meta:
         model = Comment
@@ -993,7 +963,6 @@ class CommentSerializer(serializers.ModelSerializer):
             "parent",
             "quiz",
             "question",
-            "suggestion",
             "created_at",
             "updated_at",
             "is_deleted",
@@ -1029,45 +998,11 @@ class CommentSerializer(serializers.ModelSerializer):
     def validate(self, data):
         question = data.get("question")
         quiz = data.get("quiz")
-        suggestion = data.get("suggestion")
 
         if question and quiz and str(question.quiz_id) != str(quiz.id):
             raise serializers.ValidationError({"question": "This question does not belong to the selected quiz"})
 
-        if self.instance and "suggestion" in self.initial_data:
-            raise serializers.ValidationError({"suggestion": "Cannot change suggestion after comment creation."})
-
-        if suggestion and not question:
-            raise serializers.ValidationError({"suggestion": "Suggestion comments must be attached to a question."})
-
-        if suggestion:
-            if not isinstance(suggestion, dict):
-                raise serializers.ValidationError({"suggestion": "Suggestion must be an object."})
-            payload = suggestion.get("payload", suggestion)
-            if not isinstance(payload, dict):
-                raise serializers.ValidationError({"suggestion": "Suggestion payload must be an object."})
-            suggestion_serializer = QuestionChangeSuggestionPayloadSerializer(
-                data=payload,
-                context={"question": question},
-            )
-            suggestion_serializer.is_valid(raise_exception=True)
-            data["suggestion"] = {"payload": suggestion_serializer.validated_data}
-
         return data
-
-    def create(self, validated_data):
-        suggestion_data = validated_data.pop("suggestion", None)
-        comment = Comment.objects.create(**validated_data)
-
-        if suggestion_data:
-            QuestionChangeSuggestion.objects.create(
-                comment=comment,
-                question=comment.question,
-                payload=suggestion_data["payload"],
-                base_quiz_version=comment.quiz.version,
-            )
-
-        return comment
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -1076,14 +1011,51 @@ class CommentSerializer(serializers.ModelSerializer):
             # Hide the original text but keep author attribution so the
             # thread still shows who posted the (now removed) comment.
             data["content"] = ""
-            data["suggestion"] = None
-            return data
-
-        try:
-            suggestion = instance.suggestion
-        except QuestionChangeSuggestion.DoesNotExist:
-            data["suggestion"] = None
-        else:
-            data["suggestion"] = QuestionChangeSuggestionSerializer(suggestion, context=self.context).data
 
         return data
+
+
+class QuizVersionSerializer(serializers.ModelSerializer):
+    """A version of a quiz's content, without the content."""
+
+    author = PublicUserSerializer(read_only=True)
+
+    class Meta:
+        model = QuizVersion
+        fields = [
+            "version",
+            "created_at",
+            "updated_at",
+            "author",
+            "source",
+            "restored_from",
+            "title",
+            "question_count",
+            "summary",
+        ]
+        read_only_fields = fields
+
+
+class QuizVersionDetailSerializer(QuizVersionSerializer):
+    """A version with its content. Uploaded images are resolved to `image`
+    URLs; images deleted since have none."""
+
+    content = serializers.SerializerMethodField()
+
+    class Meta(QuizVersionSerializer.Meta):
+        fields = [*QuizVersionSerializer.Meta.fields, "content"]
+        read_only_fields = fields
+
+    @extend_schema_field(serializers.DictField())
+    def get_content(self, obj):
+        snapshot = decode_snapshot(obj.snapshot)
+        items = [*snapshot["questions"], *(a for q in snapshot["questions"] for a in q["answers"])]
+        upload_ids = {item["image_upload"] for item in items if item["image_upload"]}
+        request = self.context.get("request")
+        urls = {}
+        for upload in UploadedImage.objects.filter(id__in=upload_ids):
+            url = upload.image.url
+            urls[str(upload.id)] = request.build_absolute_uri(url) if request is not None else url
+        for item in items:
+            item["image"] = urls.get(item["image_upload"]) or item["image_url"] or None
+        return snapshot

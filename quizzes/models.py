@@ -178,10 +178,16 @@ class Quiz(models.Model):
         )
 
 
-class QuestionType(models.IntegerChoices):
-    CLOSED = 0, "Zamknięte"
-    OPEN = 1, "Otwarte"
-    TRUE_FALSE = 2, "Prawda/Fałsz"
+class QuestionType(models.TextChoices):
+    SINGLE_CHOICE = "single_choice", "Jednokrotny wybór"
+    MULTIPLE_CHOICE = "multiple_choice", "Wielokrotny wybór"
+    TRUE_FALSE = "true_false", "Prawda/Fałsz"
+    OPEN = "open", "Otwarte"
+
+
+class OpenMatching(models.TextChoices):
+    EXACT = "exact", "Dokładne"
+    SIMILAR = "similar", "Podobne"
 
 
 class Question(models.Model):
@@ -198,15 +204,10 @@ class Question(models.Model):
         related_name="questions",
     )
     explanation = models.TextField(blank=True)
-    multiple = models.BooleanField(default=False)
-    question_type = models.IntegerField(
-        choices=QuestionType.choices,
-        default=QuestionType.CLOSED,
-    )
-    tf_answer = models.BooleanField(null=True, blank=True)  # true/false answer
+    type = models.CharField(max_length=20, choices=QuestionType.choices, default=QuestionType.SINGLE_CHOICE)
+    open_matching = models.CharField(max_length=10, choices=OpenMatching.choices, default=OpenMatching.EXACT)
 
     is_ai_generated = models.BooleanField(default=False)
-    is_flashcard = models.BooleanField(default=False)
     is_markdown_enabled = models.BooleanField(
         default=True, help_text="Określa, czy tekst pytania ma wspierać formatowanie Markdown"
     )
@@ -281,7 +282,7 @@ class QuizSession(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     quiz = models.ForeignKey(Quiz, on_delete=models.CASCADE, related_name="sessions")
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="quiz_sessions")
-    started_at = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
     ended_at = models.DateTimeField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
@@ -326,10 +327,10 @@ class AnswerRecord(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     session = models.ForeignKey(QuizSession, on_delete=models.CASCADE, related_name="answers")
     question = models.ForeignKey(Question, on_delete=models.CASCADE, related_name="answer_records")
-    answered_at = models.DateTimeField(auto_now_add=True)
+    answered_at = models.DateTimeField(auto_now_add=True, db_index=True)
     selected_answers = models.JSONField(
         default=list
-    )  # List of Answer UUIDs for Closed questions, free-form text for OPEN, booelan values for TRUE_FALSE
+    )  # Answer UUIDs for choice types (true/false included), one string for open
     was_correct = models.BooleanField()
 
     class Meta:
@@ -378,7 +379,7 @@ class QuizRating(models.Model):
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="quiz_ratings")
+    user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name="quiz_ratings")
     quiz = models.ForeignKey(Quiz, on_delete=models.CASCADE, related_name="ratings")
     score = models.PositiveSmallIntegerField(validators=[MinValueValidator(1), MaxValueValidator(5)])
     created_at = models.DateTimeField(auto_now_add=True)
@@ -429,47 +430,47 @@ class Comment(models.Model):
         self.save(update_fields=["is_deleted", "deleted_at"])
 
 
-class QuestionChangeSuggestionStatus(models.TextChoices):
-    PENDING = "pending", "Pending"
-    ACCEPTED = "accepted", "Accepted"
-    REJECTED = "rejected", "Rejected"
-    SUPERSEDED = "superseded", "Superseded"
+class QuizVersionSource(models.TextChoices):
+    BASELINE = "baseline", "Stan sprzed historii"
+    CREATE = "create", "Utworzenie"
+    COPY = "copy", "Kopia"
+    EDITOR = "editor", "Edytor"
+    QUESTION = "question", "Edycja pytania"
+    AI = "ai", "Asystent AI"
+    MCP = "mcp", "MCP"
+    RESTORE = "restore", "Przywrócenie"
 
 
-class QuestionChangeSuggestion(models.Model):
-    """
-    Proposed patch for a question, attached to a visible comment.
+class QuizVersion(models.Model):
+    """The content of a quiz after a change, for its version history.
 
-    The payload stores the desired target state. If ``answers`` is present,
-    it is treated as the full target answer list for the question.
+    The snapshot holds the title, description, questions, and answers with
+    their IDs, compressed. Consecutive changes by one author are merged into
+    one version; see `quizzes.services.history`.
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    comment = models.OneToOneField(Comment, on_delete=models.CASCADE, related_name="suggestion")
-    question = models.ForeignKey(Question, on_delete=models.CASCADE, related_name="change_suggestions")
-    payload = models.JSONField(default=dict)
-    base_quiz_version = models.PositiveIntegerField()
-    status = models.CharField(
-        max_length=16,
-        choices=QuestionChangeSuggestionStatus.choices,
-        default=QuestionChangeSuggestionStatus.PENDING,
-    )
-    resolved_by = models.ForeignKey(
-        User,
-        on_delete=models.SET_NULL,
-        null=True,
+    quiz = models.ForeignKey(Quiz, on_delete=models.CASCADE, related_name="versions")
+    version = models.PositiveIntegerField(help_text="Quiz.version for this content")
+    author = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    source = models.CharField(max_length=16, choices=QuizVersionSource.choices)
+    restored_from = models.PositiveIntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(default=timezone.now, help_text="Last change merged into this version")
+    title = models.CharField(max_length=255)
+    question_count = models.PositiveIntegerField(default=0)
+    summary = models.JSONField(default=dict, blank=True, help_text="Changes compared with the previous version")
+    snapshot = models.BinaryField(help_text="zlib-compressed JSON of the quiz content")
+    uploads = models.ManyToManyField(
+        "uploads.UploadedImage",
         blank=True,
-        related_name="resolved_question_suggestions",
+        related_name="quiz_versions",
+        help_text="Uploaded images the snapshot refers to, kept from orphan cleanup while this version exists",
     )
-    resolved_at = models.DateTimeField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        ordering = ["created_at"]
-        indexes = [
-            models.Index(fields=["status", "created_at"], name="qchangesug_status_created_idx"),
-        ]
+        ordering = ["-version"]
+        constraints = [UniqueConstraint(fields=["quiz", "version"], name="unique_quiz_version")]
 
     def __str__(self):
-        return f"QuestionChangeSuggestion(id={self.id}, status={self.status})"
+        return f"{self.quiz_id} v{self.version}"

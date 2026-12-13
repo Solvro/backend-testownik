@@ -8,10 +8,31 @@ router.register("users", views.UserViewSet)
 router.register("study-groups", views.StudyGroupViewSet)
 
 urlpatterns = [
+    path(
+        "account-levels/permissions/",
+        views.AccountLevelAdminPermissionsView.as_view(),
+        name="account_level_admin_permissions",
+    ),
+    path(
+        "users/<uuid:user_pk>/account-level-grants/",
+        views.UserAccountLevelGrantViewSet.as_view({"get": "list", "post": "create"}),
+        name="user_account_level_grants",
+    ),
+    path(
+        "users/<uuid:user_pk>/account-level-grants/<uuid:grant_id>/",
+        views.AccountLevelGrantViewSet.as_view({"get": "retrieve"}),
+        name="account_level_grant_detail",
+    ),
+    path(
+        "users/<uuid:user_pk>/account-level-grants/<uuid:grant_id>/revoke/",
+        views.AccountLevelGrantViewSet.as_view({"post": "revoke"}),
+        name="account_level_grant_revoke",
+    ),
     path("generate-otp/", views.GenerateOtpView.as_view(), name="generate_otp"),
     path("login-link/", views.LoginLinkView.as_view(), name="login_link"),
     path("login-otp/", views.LoginOtpView.as_view(), name="login_otp"),
     path("user/", views.CurrentUserView.as_view(), name="api_current_user"),
+    path("user/photo/", views.UserPhotoView.as_view(), name="api_user_photo"),
     path(
         "settings/",
         views.SettingsViewSet.as_view(
