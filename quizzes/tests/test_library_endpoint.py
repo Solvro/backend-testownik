@@ -1,10 +1,15 @@
+from datetime import timedelta
+
 from django.contrib.auth import get_user_model
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
 from quizzes.models import Folder, FolderType, Quiz, SharedFolder
-from users.models import StudyGroup
+from users.models import AccountLevel, AccountLevelGrant, AccountLevelGrantSource, StudyGroup
 
 User = get_user_model()
 
@@ -120,6 +125,33 @@ class LibraryTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         returned_names = {item.get("name") for item in response.data["items"] if item.get("type") == "quiz"}
         self.assertIn("Hidden Quiz", returned_names)
+
+    def test_library_prefetches_folder_owner_grants_without_n_plus_one(self):
+        AccountLevelGrant.objects.create(
+            user=self.user_a,
+            level=AccountLevel.GOLD,
+            source=AccountLevelGrantSource.ADMIN,
+            starts_at=timezone.now() - timedelta(minutes=1),
+            expires_at=timezone.now() + timedelta(days=1),
+        )
+        Quiz.objects.bulk_create(
+            [Quiz(title=f"Bulk Quiz {i}", creator=self.user_a, folder=self.folder_sub) for i in range(10)]
+        )
+
+        self.client.force_authenticate(user=self.user_a)
+        url = reverse("library-folder", kwargs={"folder_id": self.folder_sub.id})
+
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get(url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        quiz_items = [item for item in response.data["items"] if item["type"] == "quiz"]
+        self.assertEqual(len(quiz_items), 11)
+        self.assertTrue(all(item["owner"]["account_level"] == AccountLevel.GOLD for item in quiz_items))
+
+        grant_table = AccountLevelGrant._meta.db_table.lower()
+        grant_queries = [query for query in queries if grant_table in query["sql"].lower()]
+        self.assertEqual(len(grant_queries), 1)
 
 
 class LibraryBreadcrumbTests(APITestCase):
