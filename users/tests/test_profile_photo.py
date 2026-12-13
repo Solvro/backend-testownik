@@ -158,8 +158,13 @@ class UserPhotoUploadEndpointTests(APITestCase):
             first_name="Upload",
             last_name="Test",
         )
-        self.user.account_level = AccountLevel.GOLD
-        self.user.save(update_fields=["account_level"])
+        self.gold_grant = AccountLevelGrant.objects.create(
+            user=self.user,
+            level=AccountLevel.GOLD,
+            source=AccountLevelGrantSource.ADMIN,
+            starts_at=timezone.now() - timedelta(minutes=1),
+            expires_at=None,
+        )
         self.client.force_authenticate(user=self.user)
         self.url = reverse("api_user_photo")
 
@@ -235,15 +240,15 @@ class UserPhotoUploadEndpointTests(APITestCase):
         self.assertEqual(self.client.delete(self.url).status_code, 403)
 
     def test_non_gold_user_cannot_upload_but_can_delete_custom_photo(self):
-        self.user.account_level = AccountLevel.BASIC
-        self.user.save(update_fields=["account_level"])
+        self.gold_grant.delete()
+        self.user.refresh_from_db()
 
         self.assertEqual(self.client.post(self.url, {"photo": _create_test_image_file()}).status_code, 403)
         self.assertEqual(self.client.delete(self.url).status_code, 200)
 
     def test_temporary_gold_access_expires_for_an_already_authenticated_user(self):
-        self.user.account_level = AccountLevel.BASIC
-        self.user.save(update_fields=["account_level"])
+        self.gold_grant.delete()
+        self.user.refresh_from_db()
         grant = AccountLevelGrant.objects.create(
             user=self.user,
             level=AccountLevel.GOLD,

@@ -23,6 +23,11 @@ urlpatterns = [
         views.AccountLevelGrantViewSet.as_view({"get": "retrieve"}),
         name="account_level_grant_detail",
     ),
+    path(
+        "users/<uuid:user_pk>/account-level-grants/<uuid:grant_id>/revoke/",
+        views.AccountLevelGrantViewSet.as_view({"post": "revoke"}),
+        name="account_level_grant_revoke",
+    ),
     path("generate-otp/", views.GenerateOtpView.as_view(), name="generate_otp"),
     path("login-link/", views.LoginLinkView.as_view(), name="login_link"),
     path("login-otp/", views.LoginOtpView.as_view(), name="login_otp"),

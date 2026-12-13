@@ -14,6 +14,7 @@ from ai.models import AIModel
 from users.account_levels import (
     MAX_DURATION_DAYS,
     MAX_DURATION_MONTHS,
+    MAX_REASON_LENGTH,
     get_account_level_state,
     get_effective_account_level,
 )
@@ -110,7 +111,6 @@ class CurrentUserDefault:
 
 class AccountLevelDetailsSerializer(serializers.Serializer):
     effective_level = serializers.ChoiceField(choices=AccountLevel.choices)
-    permanent_level = serializers.ChoiceField(choices=AccountLevel.choices)
     expires_at = serializers.DateTimeField(allow_null=True)
     next_level = serializers.ChoiceField(choices=AccountLevel.choices, allow_null=True)
 
@@ -153,7 +153,6 @@ class UserSerializer(serializers.ModelSerializer):
         return AccountLevelDetailsSerializer(
             {
                 "effective_level": state.effective_level,
-                "permanent_level": state.permanent_level,
                 "expires_at": state.expires_at,
                 "next_level": state.next_level,
             }
@@ -274,6 +273,7 @@ class AccountLevelGrantSerializer(serializers.ModelSerializer):
     """
 
     created_by_email = serializers.EmailField(source="created_by.email", read_only=True, allow_null=True)
+    revoked_by_email = serializers.EmailField(source="revoked_by.email", read_only=True, allow_null=True)
 
     class Meta:
         model = AccountLevelGrant
@@ -288,8 +288,24 @@ class AccountLevelGrantSerializer(serializers.ModelSerializer):
             "created_at",
             "created_by",
             "created_by_email",
+            "revoked_at",
+            "revoked_by",
+            "revoked_by_email",
+            "revoked_reason",
         ]
         read_only_fields = fields
+
+
+class AccountLevelGrantRevokeSerializer(serializers.Serializer):
+    """Validates input for revoking an account level grant early via the admin API."""
+
+    reason = serializers.CharField(
+        max_length=MAX_REASON_LENGTH,
+        required=False,
+        allow_blank=True,
+        default="",
+        help_text="Optional reason for revoking the grant early.",
+    )
 
 
 class AccountLevelGrantCreateSerializer(serializers.Serializer):

@@ -31,5 +31,8 @@ SPECTACULAR_SETTINGS = {
         "ErrorCode415Enum": "drf_standardized_errors.openapi_serializers.ErrorCode415Enum.choices",
         "ErrorCode429Enum": "drf_standardized_errors.openapi_serializers.ErrorCode429Enum.choices",
         "ErrorCode500Enum": "drf_standardized_errors.openapi_serializers.ErrorCode500Enum.choices",
+        "AccountLevelEnum": "users.models.AccountLevel.choices",
+        "AccountLevelGrantSourceEnum": "users.models.AccountLevelGrantSource.choices",
+        "SourceEnum": "quizzes.models.QuizVersionSource.choices",
     },
 }
