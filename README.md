@@ -77,7 +77,7 @@
 Po uruchomieniu API będzie dostępne pod:  
 [http://localhost:8000/](http://localhost:8000/)
 
-Zdjęcia profilowe wymagają osobnego workera: `python manage.py db_worker --backend background --queue-name '*'`. Przy `DEBUG=True` są przetwarzane od razu w żądaniu.
+Zdjęcia profilowe i generowanie quizów z PDF wymagają osobnego workera: `python manage.py db_worker --backend background --queue-name '*'`. Przy `DEBUG=True` zadania są przetwarzane od razu w żądaniu; aby lokalnie zobaczyć postęp generowania, ustaw `BACKGROUND_TASKS_INLINE=False` i uruchom workera.
 
 ---
 

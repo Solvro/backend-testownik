@@ -1,14 +1,14 @@
-import logging
-
+from django.db.models import Prefetch
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
+from drf_spectacular.utils import OpenApiParameter, PolymorphicProxySerializer, extend_schema, extend_schema_view
 from rest_framework import generics, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import ParseError, ValidationError
 from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import UserRateThrottle
 
 from quizzes.permissions import IsInternalApiRequest
 from users.models import User
@@ -17,12 +17,15 @@ from .models import (
     AIAccountLimit,
     AIChatConversation,
     AIModel,
+    AIQuizGenerationJob,
+    AIQuizGenerationSource,
     AIUsageEvent,
     AIUsageSettings,
     AIUserLimitOverride,
 )
 from .permissions import CanManageAILimits, HasAIStatsPermission
-from .quiz_generator.quiz_generation import QuizGenerationError
+from .quiz_generator.errors import QuizGenerationError, QuizGenerationInProgress, QuizGenerationQuotaExceeded
+from .quiz_generator.service import start_quiz_generation
 from .selectors import get_admin_stats, get_admin_users
 from .serializers import (
     AdminPermissionsSerializer,
@@ -45,22 +48,23 @@ from .serializers import (
     InternalQuotaCheckSerializer,
     InternalUsageReportSerializer,
     MyUsageQuerySerializer,
+    QuizGenerationErrorSerializer,
+    QuizGenerationInProgressSerializer,
+    QuizGenerationJobSerializer,
+    QuizGenerationJobSummarySerializer,
     QuotaDecisionSerializer,
+    ThrottledSerializer,
     UsageReportResultSerializer,
 )
 from .services import (
-    AIQuotaExceeded,
     AIUsageAccessDenied,
     available_models_for_user,
     check_quota,
-    generate_json_quiz_from_pdf,
     get_usage_summary,
     record_usage,
     reset_all_limits,
     soft_delete_model,
 )
-
-logger = logging.getLogger(__name__)
 
 INTERNAL_API_KEY_HEADER = OpenApiParameter(
     name="Api-Key",
@@ -362,43 +366,104 @@ class AdminStatsView(generics.GenericAPIView):
         return Response(self.get_serializer(get_admin_stats(**query.validated_data)).data)
 
 
+class QuizGenerationThrottle(UserRateThrottle):
+    scope = "ai_quiz_generation"
+    rate = "5/m"
+
+
 class GenerateQuizView(generics.GenericAPIView):
+    """Queue a quiz generation from a PDF (POST) or list your recent generations (GET)."""
+
     permission_classes = (IsAuthenticated,)
     serializer_class = GenerateQuizFromPDFSerializer
     parser_classes = (MultiPartParser, FormParser)
+    queryset = AIQuizGenerationJob.objects.none()  # For the schema; requests filter by user below.
+    recent_jobs = 20
+
+    def get_throttles(self):
+        # Polling is cheap; only starting a generation is limited.
+        return [QuizGenerationThrottle()] if self.request.method == "POST" else []
+
+    @extend_schema(responses={status.HTTP_200_OK: QuizGenerationJobSummarySerializer(many=True)})
+    def get(self, request):
+        jobs = (
+            AIQuizGenerationJob.objects.filter(user=request.user)
+            .defer("result")
+            .prefetch_related(Prefetch("sources", AIQuizGenerationSource.objects.defer("data")))[: self.recent_jobs]
+        )
+        return Response(QuizGenerationJobSummarySerializer(jobs, many=True).data)
 
     @extend_schema(
-        request=GenerateQuizFromPDFSerializer,
+        request={"multipart/form-data": GenerateQuizFromPDFSerializer},
         responses={
-            status.HTTP_200_OK: OpenApiTypes.OBJECT,
-            status.HTTP_400_BAD_REQUEST: OpenApiTypes.OBJECT,
-            status.HTTP_403_FORBIDDEN: OpenApiTypes.OBJECT,
-            status.HTTP_429_TOO_MANY_REQUESTS: OpenApiTypes.OBJECT,
+            status.HTTP_202_ACCEPTED: QuizGenerationJobSerializer,
+            status.HTTP_400_BAD_REQUEST: QuizGenerationErrorSerializer,
+            status.HTTP_403_FORBIDDEN: QuizGenerationErrorSerializer,
+            status.HTTP_409_CONFLICT: PolymorphicProxySerializer(
+                component_name="QuizGenerationConflict",
+                serializers=[QuizGenerationInProgressSerializer, QuotaDecisionSerializer],
+                resource_type_field_name=None,
+            ),
+            status.HTTP_429_TOO_MANY_REQUESTS: PolymorphicProxySerializer(
+                component_name="QuizGenerationTooManyRequests",
+                serializers=[QuotaDecisionSerializer, ThrottledSerializer],
+                resource_type_field_name=None,
+            ),
+            status.HTTP_503_SERVICE_UNAVAILABLE: QuizGenerationErrorSerializer,
         },
     )
     def post(self, request):
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
+        try:
+            payload = request.data
+        except ParseError:
+            return Response(
+                {"code": "invalid_request", "detail": "The request body could not be parsed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        serializer = self.get_serializer(data=payload)
+        if not serializer.is_valid():
+            # One 400 body for this endpoint: field errors travel under "errors".
+            return Response(
+                {"code": "invalid_request", "detail": "The request is invalid.", "errors": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         data = serializer.validated_data
 
         try:
-            quiz_json = generate_json_quiz_from_pdf(
+            job = start_quiz_generation(
                 user=request.user,
-                pdf_file=data["pdf_file"],
+                pdf_files=data["pdf_files"],
                 question_count=data["question_count"],
                 difficulty=data["difficulty"],
-                request_id=data["request_id"],
+                model=data.get("model") or None,
             )
         except AIUsageAccessDenied as error:
             return Response({"code": error.code}, status=status.HTTP_403_FORBIDDEN)
-        except AIQuotaExceeded as error:
+        except QuizGenerationQuotaExceeded as error:
+            response_status = (
+                status.HTTP_409_CONFLICT
+                if error.decision["exceeded_window"] == "model_unavailable"
+                else status.HTTP_429_TOO_MANY_REQUESTS
+            )
+            return Response(QuotaDecisionSerializer(error.decision).data, status=response_status)
+        except QuizGenerationInProgress as error:
             return Response(
-                {"code": "quota_exceeded", "resets_at": error.decision["resets_at"]},
-                status=status.HTTP_429_TOO_MANY_REQUESTS,
+                {"code": error.code, "detail": error.message, "job_id": error.job_id}, status=error.status_code
             )
         except QuizGenerationError as error:
-            return Response({"detail": str(error)}, status=status.HTTP_400_BAD_REQUEST)
-        except ValueError:
-            return Response({"detail": "Unable to generate the quiz."}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"code": error.code, "detail": error.message}, status=error.status_code)
+        job.refresh_from_db()  # Inline task backends may already have finished it.
+        return Response(QuizGenerationJobSerializer(job).data, status=status.HTTP_202_ACCEPTED)
 
-        return Response(quiz_json, status=status.HTTP_200_OK)
+
+class QuizGenerationJobView(generics.RetrieveAPIView):
+    """Poll one of your quiz generations for its stage, progress and result."""
+
+    permission_classes = (IsAuthenticated,)
+    serializer_class = QuizGenerationJobSerializer
+    lookup_url_kwarg = "job_id"
+
+    def get_queryset(self):
+        return AIQuizGenerationJob.objects.filter(user=self.request.user).prefetch_related(
+            Prefetch("sources", AIQuizGenerationSource.objects.defer("data"))
+        )

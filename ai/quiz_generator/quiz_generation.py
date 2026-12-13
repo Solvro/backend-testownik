@@ -1,95 +1,93 @@
-import os
+import re
+from dataclasses import dataclass, field
 from uuid import uuid4
 
-from django.conf import settings
-from openai import OpenAI
+from rest_framework.exceptions import ValidationError
 
-from ai.models import AIModel
+from quizzes.models import QuestionType
+from quizzes.models import Quiz as QuizModel
+from quizzes.services.question_validation import validate_question
 
-from .prompts import PROMPT_QUIZ_GENERATOR
 from .quiz_schema import Quiz
 
-
-def get_openai_client() -> OpenAI:
-    api_key = getattr(settings, "OPENAI_API_KEY", os.getenv("OPENAI_API_KEY"))
-    return OpenAI(api_key=api_key)
-
-
-class QuizGenerationError(ValueError):
-    """Error shown to the user."""
+MIN_ANSWERS = 2
+MAX_ANSWERS = 5
+CLOSING_FENCE = re.compile(r"</(document)", re.IGNORECASE)
+TITLE_MAX_LENGTH = QuizModel._meta.get_field("title").max_length
 
 
-def get_quiz_model() -> AIModel:
-    model_name = getattr(settings, "OPENAI_QUIZ_MODEL", "gpt-5.6-luna")
+@dataclass
+class ChunkResult:
+    index: int
+    quiz: Quiz | None = None
+    usage: dict = field(default_factory=dict)
+    finish_reason: str = ""
+    error: str = ""
 
+
+def token_count(value) -> int:
+    """A provider-reported token count, or 0 when it is missing or malformed."""
     try:
-        return AIModel.objects.get(
-            model=model_name,
-            active=True,
-            deleted_at__isnull=True,
-        )
-    except AIModel.DoesNotExist:
-        raise QuizGenerationError("Quiz generation is currently unavailable.") from None
+        return max(0, int(value or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
-def generate_quiz(
-    chunk: str,
-    question_count: int = 3,
-    difficulty: str = "medium",
-    client: OpenAI | None = None,
-    ai_model: AIModel | None = None,
-) -> tuple[Quiz, dict]:
-    client = client or get_openai_client()
-    ai_model = ai_model or get_quiz_model()
-
-    prompt = f"""
-Generate quiz strictly from this content:
+def build_prompt(chunk: str, question_count: int, difficulty: str) -> str:
+    # A literal closing tag in the PDF must not end the document fence early.
+    document = CLOSING_FENCE.sub(r"<\\/\1", chunk)
+    return f"""Generate quiz strictly from the document below.
 question_count: {question_count}
 difficulty: {difficulty}
 
-content:
-{chunk}
+<document>
+{document}
+</document>
 """
 
-    response = client.beta.chat.completions.parse(
-        model=ai_model.model,
-        messages=[
-            {"role": "system", "content": PROMPT_QUIZ_GENERATOR},
-            {"role": "user", "content": prompt},
-        ],
-        response_format=Quiz,
-    )
 
-    details = getattr(response.usage, "prompt_tokens_details", None)
-    cached = getattr(details, "cached_tokens", 0) or 0
-
-    usage_info = {
-        "model": ai_model.model,
-        "input_tokens": response.usage.prompt_tokens - cached,
-        "output_tokens": response.usage.completion_tokens,
-        "cache_read_tokens": cached,
+def _build_question(question, order: int) -> dict | None:
+    # Drop blank answers before numbering them, so order stays 1..n.
+    non_blank = [(answer.text.strip(), answer.is_correct) for answer in question.answers if answer.text.strip()]
+    answers = [
+        {"id": str(uuid4()), "order": position, "text": text, "is_correct": is_correct}
+        for position, (text, is_correct) in enumerate(non_blank, start=1)
+    ]
+    if not question.text.strip() or not MIN_ANSWERS <= len(answers) <= MAX_ANSWERS:
+        return None
+    data = {
+        "id": str(uuid4()),
+        "order": order,
+        "text": question.text.strip(),
+        "explanation": question.explanation.strip(),
+        "type": QuestionType.MULTIPLE_CHOICE if question.multiple else QuestionType.SINGLE_CHOICE,
+        "is_ai_generated": True,
+        "answers": answers,
     }
+    try:
+        validate_question(data)
+    except ValidationError:
+        return None
+    if data["type"] == QuestionType.MULTIPLE_CHOICE and not any(answer["is_correct"] for answer in answers):
+        return None
+    return data
 
-    return response.choices[0].message.parsed, usage_info
 
-
-def fix_quiz(quiz: dict) -> dict:
+def build_quiz(quizzes: list[Quiz], question_count: int) -> dict:
+    """Merge per-chunk results into the current quiz format, dropping invalid questions."""
+    questions = []
+    for quiz in quizzes:
+        for question in quiz.questions:
+            if len(questions) >= question_count:
+                break
+            built = _build_question(question, len(questions) + 1)
+            if built is not None:
+                questions.append(built)
+    title = next((title for quiz in quizzes if (title := quiz.title.strip())), "Wygenerowany quiz")
+    description = next((description for quiz in quizzes if (description := quiz.description.strip())), "")
     return {
-        **quiz,
-        "questions": [
-            {
-                **q,
-                "id": str(uuid4()),
-                "order": i + 1,
-                "answers": [
-                    {
-                        **a,
-                        "id": str(uuid4()),
-                        "order": j + 1,
-                    }
-                    for j, a in enumerate(q.get("answers", []))
-                ],
-            }
-            for i, q in enumerate(quiz.get("questions", []))
-        ],
+        "title": title[:TITLE_MAX_LENGTH],
+        "description": description,
+        "is_ai_generated": True,
+        "questions": questions,
     }

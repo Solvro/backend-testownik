@@ -1,9 +1,11 @@
 from decimal import Decimal
 
-from django.core.validators import FileExtensionValidator
 from django.db import transaction
 from django.db.models import Max
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
+
+from quizzes.models import QuestionType
 
 from .models import (
     AIAccountLimit,
@@ -11,11 +13,22 @@ from .models import (
     AIChatMessage,
     AIModel,
     AIProvider,
+    AIQuizGenerationJob,
+    AIQuizGenerationSource,
     AIUsageEvent,
     AIUsageScope,
     AIUsageSettings,
     AIUserLimitOverride,
 )
+from .quiz_generator.pdf_reading import (
+    MAX_PDF_FILES,
+    MAX_PDF_SIZE_BYTES,
+    MAX_PDF_SIZE_MB,
+    MAX_TOTAL_PDF_SIZE_BYTES,
+    MAX_TOTAL_PDF_SIZE_MB,
+)
+
+MAX_GENERATED_QUESTIONS = 50
 
 
 class CompactDecimalField(serializers.DecimalField):
@@ -488,10 +501,124 @@ class AdminStatsSerializer(serializers.Serializer):
 
 
 class GenerateQuizFromPDFSerializer(serializers.Serializer):
-    pdf_file = serializers.FileField(
-        allow_empty_file=False,
-        validators=[FileExtensionValidator(["pdf"])],
+    pdf_files = serializers.ListField(
+        child=serializers.FileField(allow_empty_file=False),
+        min_length=1,
+        max_length=MAX_PDF_FILES,
+        help_text=f"1–{MAX_PDF_FILES} PDFs, each at most {MAX_PDF_SIZE_MB} MB and {MAX_TOTAL_PDF_SIZE_MB} MB together. "
+        "Repeat the field to send several files.",
     )
-    question_count = serializers.IntegerField(min_value=1, max_value=100, default=10)
+    question_count = serializers.IntegerField(min_value=1, max_value=MAX_GENERATED_QUESTIONS, default=10)
     difficulty = serializers.ChoiceField(choices=("easy", "medium", "hard"), default="medium")
-    request_id = serializers.CharField(max_length=100)
+    model = serializers.CharField(
+        max_length=100,
+        required=False,
+        allow_blank=True,
+        help_text="Silver and gold accounts only: an OpenAI model id from /api/ai/models/. "
+        "Defaults to the saved model preference; other accounts always use the default model.",
+    )
+
+    def validate_pdf_files(self, files):
+        for upload in files:
+            if upload.size > MAX_PDF_SIZE_BYTES:
+                raise serializers.ValidationError(f"{upload.name} is larger than {MAX_PDF_SIZE_MB} MB.")
+        if sum(upload.size for upload in files) > MAX_TOTAL_PDF_SIZE_BYTES:
+            raise serializers.ValidationError(f"The PDFs must be at most {MAX_TOTAL_PDF_SIZE_MB} MB together.")
+        return files
+
+
+class GeneratedAnswerSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    order = serializers.IntegerField()
+    text = serializers.CharField()
+    is_correct = serializers.BooleanField()
+
+
+class GeneratedQuestionSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    order = serializers.IntegerField()
+    text = serializers.CharField()
+    explanation = serializers.CharField(allow_blank=True)
+    type = serializers.ChoiceField(choices=QuestionType.choices)
+    is_ai_generated = serializers.BooleanField()
+    answers = GeneratedAnswerSerializer(many=True)
+
+
+class GeneratedQuizSerializer(serializers.Serializer):
+    title = serializers.CharField()
+    description = serializers.CharField(allow_blank=True)
+    is_ai_generated = serializers.BooleanField()
+    questions = GeneratedQuestionSerializer(many=True)
+
+
+class QuizGenerationErrorSerializer(serializers.Serializer):
+    code = serializers.CharField()
+    detail = serializers.CharField(required=False)
+    errors = serializers.DictField(
+        child=serializers.ListField(child=serializers.CharField()),
+        required=False,
+        help_text="Field errors, present when code is invalid_request.",
+    )
+
+
+class ThrottledSerializer(serializers.Serializer):
+    detail = serializers.CharField()
+
+
+class QuizGenerationJobErrorSerializer(serializers.Serializer):
+    code = serializers.CharField()
+    message = serializers.CharField()
+    quota = QuotaDecisionSerializer(allow_null=True, help_text="The quota decision when code is quota_exceeded.")
+
+
+class QuizGenerationSourceSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = AIQuizGenerationSource
+        fields = ("name", "size")
+        read_only_fields = fields
+
+
+class QuizGenerationJobSerializer(serializers.ModelSerializer):
+    model = serializers.CharField(source="model_id", allow_null=True)
+    files = QuizGenerationSourceSerializer(source="sources", many=True, read_only=True)
+    error = serializers.SerializerMethodField()
+    result = GeneratedQuizSerializer(allow_null=True, help_text="The generated quiz once status is succeeded.")
+
+    class Meta:
+        model = AIQuizGenerationJob
+        fields = (
+            "id",
+            "status",
+            "stage",
+            "progress",
+            "files_done",
+            "files_total",
+            "calls_done",
+            "calls_total",
+            "question_count",
+            "difficulty",
+            "model",
+            "files",
+            "created_at",
+            "started_at",
+            "finished_at",
+            "error",
+            "result",
+        )
+        read_only_fields = fields
+
+    @extend_schema_field(QuizGenerationJobErrorSerializer(allow_null=True))
+    def get_error(self, job):
+        if job.status != AIQuizGenerationJob.Status.FAILED:
+            return None
+        return {"code": job.error_code, "message": job.error_message, "quota": job.error_details}
+
+
+class QuizGenerationJobSummarySerializer(QuizGenerationJobSerializer):
+    class Meta(QuizGenerationJobSerializer.Meta):
+        fields = tuple(field for field in QuizGenerationJobSerializer.Meta.fields if field != "result")
+        read_only_fields = fields
+
+
+class QuizGenerationInProgressSerializer(QuizGenerationErrorSerializer):
+    job_id = serializers.UUIDField()
