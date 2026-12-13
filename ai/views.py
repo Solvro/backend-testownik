@@ -1,11 +1,17 @@
+from datetime import timedelta
+
+from django.db.models import Prefetch
+from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
+from drf_spectacular.utils import OpenApiParameter, PolymorphicProxySerializer, extend_schema, extend_schema_view
 from rest_framework import generics, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import ParseError, ValidationError
 from rest_framework.pagination import LimitOffsetPagination
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import UserRateThrottle
 
 from quizzes.permissions import IsInternalApiRequest
 from users.models import User
@@ -14,11 +20,15 @@ from .models import (
     AIAccountLimit,
     AIChatConversation,
     AIModel,
+    AIQuizGenerationJob,
+    AIQuizGenerationSource,
     AIUsageEvent,
     AIUsageSettings,
     AIUserLimitOverride,
 )
 from .permissions import CanManageAILimits, HasAIStatsPermission
+from .quiz_generator.errors import QuizGenerationError, QuizGenerationInProgress, QuizGenerationQuotaExceeded
+from .quiz_generator.service import expire_stale_jobs, start_quiz_generation
 from .selectors import get_admin_stats, get_admin_users
 from .serializers import (
     AdminPermissionsSerializer,
@@ -37,10 +47,16 @@ from .serializers import (
     AIUserLimitOverrideResponseSerializer,
     AIUserLimitOverrideSerializer,
     AvailableAIModelsSerializer,
+    GenerateQuizFromPDFSerializer,
     InternalQuotaCheckSerializer,
     InternalUsageReportSerializer,
     MyUsageQuerySerializer,
+    QuizGenerationErrorSerializer,
+    QuizGenerationInProgressSerializer,
+    QuizGenerationJobSerializer,
+    QuizGenerationJobSummarySerializer,
     QuotaDecisionSerializer,
+    ThrottledSerializer,
     UsageReportResultSerializer,
 )
 from .services import (
@@ -351,3 +367,140 @@ class AdminStatsView(generics.GenericAPIView):
         query = AdminStatsQuerySerializer(data=request.query_params)
         query.is_valid(raise_exception=True)
         return Response(self.get_serializer(get_admin_stats(**query.validated_data)).data)
+
+
+class QuizGenerationThrottle(UserRateThrottle):
+    """Limits requests per server process, and started generations across all of them.
+
+    The cache behind UserRateThrottle is local to a process, so the jobs in the
+    database are counted as well.
+    """
+
+    scope = "ai_quiz_generation"
+    rate = "5/m"
+
+    def allow_request(self, request, view):
+        # The database first: super() counts every request it allows, so a retry refused here
+        # would otherwise prolong the wait.
+        self.db_wait = None
+        now = timezone.now()
+        window = timedelta(seconds=self.duration)
+        started = list(
+            AIQuizGenerationJob.objects.filter(user=request.user, created_at__gt=now - window)
+            .order_by("-created_at")
+            .values_list("created_at", flat=True)[: self.num_requests]
+        )
+        if len(started) >= self.num_requests:
+            self.db_wait = (started[-1] + window - now).total_seconds()
+            return False
+        return super().allow_request(request, view)
+
+    def wait(self):
+        return super().wait() if self.db_wait is None else self.db_wait
+
+
+def _flat_errors(serializer):
+    """Field errors as plain lists; a ListField reports the errors of its items by index."""
+    return {
+        field: [message for item in errors.values() for message in item] if isinstance(errors, dict) else errors
+        for field, errors in serializer.errors.items()
+    }
+
+
+def _own_generation_jobs(user):
+    """The user's jobs without their uploads, after failing those whose worker is gone."""
+    jobs = AIQuizGenerationJob.objects.filter(user=user)
+    expire_stale_jobs(jobs)
+    return jobs.prefetch_related(Prefetch("sources", AIQuizGenerationSource.objects.defer("data")))
+
+
+class GenerateQuizView(generics.GenericAPIView):
+    """Queue a quiz generation from a PDF (POST) or list your recent generations (GET)."""
+
+    permission_classes = (IsAuthenticated,)
+    serializer_class = GenerateQuizFromPDFSerializer
+    parser_classes = (MultiPartParser, FormParser)
+    queryset = AIQuizGenerationJob.objects.none()  # For the schema; requests filter by user below.
+    recent_jobs = 20
+
+    def get_throttles(self):
+        # Polling is cheap; only starting a generation is limited.
+        return [QuizGenerationThrottle()] if self.request.method == "POST" else []
+
+    @extend_schema(responses={status.HTTP_200_OK: QuizGenerationJobSummarySerializer(many=True)})
+    def get(self, request):
+        jobs = _own_generation_jobs(request.user).defer("result")[: self.recent_jobs]
+        return Response(QuizGenerationJobSummarySerializer(jobs, many=True).data)
+
+    @extend_schema(
+        request={"multipart/form-data": GenerateQuizFromPDFSerializer},
+        responses={
+            status.HTTP_202_ACCEPTED: QuizGenerationJobSerializer,
+            status.HTTP_400_BAD_REQUEST: QuizGenerationErrorSerializer,
+            status.HTTP_403_FORBIDDEN: QuizGenerationErrorSerializer,
+            status.HTTP_409_CONFLICT: PolymorphicProxySerializer(
+                component_name="QuizGenerationConflict",
+                serializers=[QuizGenerationInProgressSerializer, QuotaDecisionSerializer],
+                resource_type_field_name=None,
+            ),
+            status.HTTP_429_TOO_MANY_REQUESTS: PolymorphicProxySerializer(
+                component_name="QuizGenerationTooManyRequests",
+                serializers=[QuotaDecisionSerializer, ThrottledSerializer],
+                resource_type_field_name=None,
+            ),
+            status.HTTP_503_SERVICE_UNAVAILABLE: QuizGenerationErrorSerializer,
+        },
+    )
+    def post(self, request):
+        try:
+            payload = request.data
+        except ParseError:
+            return Response(
+                {"code": "invalid_request", "detail": "The request body could not be parsed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        serializer = self.get_serializer(data=payload)
+        if not serializer.is_valid():
+            # One 400 body for this endpoint: field errors travel under "errors".
+            return Response(
+                {"code": "invalid_request", "detail": "The request is invalid.", "errors": _flat_errors(serializer)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        data = serializer.validated_data
+
+        try:
+            job = start_quiz_generation(
+                user=request.user,
+                pdf_files=data["pdf_files"],
+                question_count=data["question_count"],
+                difficulty=data["difficulty"],
+                model=data.get("model") or None,
+            )
+        except AIUsageAccessDenied as error:
+            return Response({"code": error.code}, status=status.HTTP_403_FORBIDDEN)
+        except QuizGenerationQuotaExceeded as error:
+            response_status = (
+                status.HTTP_409_CONFLICT
+                if error.decision["exceeded_window"] == "model_unavailable"
+                else status.HTTP_429_TOO_MANY_REQUESTS
+            )
+            return Response(QuotaDecisionSerializer(error.decision).data, status=response_status)
+        except QuizGenerationInProgress as error:
+            return Response(
+                {"code": error.code, "detail": error.message, "job_id": error.job_id}, status=error.status_code
+            )
+        except QuizGenerationError as error:
+            return Response({"code": error.code, "detail": error.message}, status=error.status_code)
+        job = _own_generation_jobs(request.user).get(pk=job.pk)  # Inline task backends may have finished it.
+        return Response(QuizGenerationJobSerializer(job).data, status=status.HTTP_202_ACCEPTED)
+
+
+class QuizGenerationJobView(generics.RetrieveAPIView):
+    """Poll one of your quiz generations for its stage, progress and result."""
+
+    permission_classes = (IsAuthenticated,)
+    serializer_class = QuizGenerationJobSerializer
+    lookup_url_kwarg = "job_id"
+
+    def get_queryset(self):
+        return _own_generation_jobs(self.request.user)

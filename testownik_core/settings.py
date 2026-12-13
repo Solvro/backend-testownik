@@ -79,6 +79,12 @@ JWT_COOKIE_DOMAIN = os.getenv("JWT_COOKIE_DOMAIN", None)
 
 CORS_ALLOW_CREDENTIALS = True
 
+# Server-side quiz generation calls OpenAI and/or Anthropic, whichever has a key. The default model
+# (used by accounts that cannot choose one) must be an active entry in the AI model registry.
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
+QUIZ_GENERATION_MODEL = os.getenv("QUIZ_GENERATION_MODEL", os.getenv("OPENAI_QUIZ_MODEL", "gpt-5.6-luna"))
+
 # Application definition
 
 INSTALLED_APPS = [
@@ -331,15 +337,21 @@ SPECTACULAR_SETTINGS = spectacular.SPECTACULAR_SETTINGS
 
 # Durable background work (one queue per kind of task) is consumed by
 # `manage.py db_worker --backend background --queue-name '*'`.
-# In development it runs inline by default, so no separate worker is needed.
+# In development it runs inline by default, so no separate worker is needed; set
+# BACKGROUND_TASKS_INLINE=False to queue it (e.g. to watch quiz generation progress).
 # Keep the existing email task behavior on the default backend.
+BACKGROUND_TASKS_INLINE = os.getenv("BACKGROUND_TASKS_INLINE", str(DEBUG)).lower() in ("1", "true", "yes")
 TASKS = {
     "default": {
         "BACKEND": "django.tasks.backends.immediate.ImmediateBackend",
     },
     "background": {
-        "BACKEND": ("django.tasks.backends.immediate.ImmediateBackend" if DEBUG else "django_tasks_db.DatabaseBackend"),
-        "QUEUES": ["images"],
+        "BACKEND": (
+            "django.tasks.backends.immediate.ImmediateBackend"
+            if BACKGROUND_TASKS_INLINE
+            else "django_tasks_db.DatabaseBackend"
+        ),
+        "QUEUES": ["images", "ai"],
     },
 }
 

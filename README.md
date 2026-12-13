@@ -42,13 +42,17 @@ python manage.py runserver
 
 Check the [server status](http://localhost:8000/api/status/) or open [Swagger UI](http://localhost:8000/api/swagger/).
 
-## <img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/book-open.svg" alt=""> Profile picture processing
+## <img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/book-open.svg" alt=""> Background tasks
 
-With `DEBUG=True`, Django processes pictures immediately. With `DEBUG=False`, run the task queue worker in a separate terminal.
+Profile pictures and quizzes generated from PDFs are processed as background tasks. With `DEBUG=True`, Django runs them immediately, inside the request. With `DEBUG=False`, run the task queue worker in a separate terminal.
 
 ```bash
 python manage.py db_worker --backend background --queue-name '*'
 ```
+
+To watch the progress of quiz generation locally, set `BACKGROUND_TASKS_INLINE=False` and run the worker.
+
+A worker runs one task at a time and a quiz can take a few minutes. In production, give quizzes their own worker with `--queue-name ai`, and run the other one with `--queue-name images`.
 
 ## <img src="https://raw.githubusercontent.com/Solvro/pm-testownik/main/docs/readme/list-checks.svg" alt=""> Useful commands
 
