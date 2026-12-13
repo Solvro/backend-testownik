@@ -3,6 +3,11 @@ from django.conf import settings
 from django.db import migrations, models
 
 
+def delete_revoked_grants(apps, schema_editor):
+    AccountLevelGrant = apps.get_model("users", "AccountLevelGrant")
+    AccountLevelGrant.objects.filter(revoked_at__isnull=False).delete()
+
+
 class Migration(migrations.Migration):
     dependencies = [
         ("users", "0019_merge_20261123_1757"),
@@ -37,5 +42,9 @@ class Migration(migrations.Migration):
         migrations.AddIndex(
             model_name="accountlevelgrant",
             index=models.Index(fields=["user", "revoked_at", "expires_at"], name="account_grant_user_active_idx"),
+        ),
+        migrations.RunPython(
+            migrations.RunPython.noop,
+            reverse_code=delete_revoked_grants,
         ),
     ]

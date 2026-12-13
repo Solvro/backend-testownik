@@ -110,7 +110,25 @@ class AccountLevelGrantMigrationTests(TransactionTestCase):
             self.assertIsNone(gold_grant.expires_at)
             self.assertIsNone(gold_grant.revoked_at)
 
-            # Reverse back to 0019 restores User.account_level and removes legacy migration grants
+            # Add an ordinary scheduled indefinite grant and a revoked active grant before reversing
+            scheduled_grant = grant_model.objects.create(
+                user_id=basic_user.pk,
+                level="gold",
+                source="reward",
+                starts_at=timezone.now() + timedelta(days=30),
+                expires_at=None,
+            )
+            revoked_grant = grant_model.objects.create(
+                user_id=basic_user.pk,
+                level="gold",
+                source="admin",
+                starts_at=timezone.now() - timedelta(days=1),
+                expires_at=timezone.now() + timedelta(days=30),
+                revoked_at=timezone.now(),
+            )
+
+            # Reverse back to 0019 restores only legacy User.account_level, keeps scheduled grants untouched,
+            # and deletes revoked grants so rolling back 0020 does not reactivate them.
             executor = MigrationExecutor(connection)
             executor.migrate(before_replace)
             restored_user_model = executor.loader.project_state(before_replace).apps.get_model("users", "User")
@@ -120,6 +138,8 @@ class AccountLevelGrantMigrationTests(TransactionTestCase):
             self.assertEqual(restored_user_model.objects.get(pk=basic_user.pk).account_level, "basic")
             self.assertEqual(restored_user_model.objects.get(pk=silver_user.pk).account_level, "silver")
             self.assertEqual(restored_user_model.objects.get(pk=gold_user.pk).account_level, "gold")
-            self.assertEqual(restored_grant_model.objects.count(), 0)
+            self.assertTrue(restored_grant_model.objects.filter(pk=scheduled_grant.pk).exists())
+            self.assertFalse(restored_grant_model.objects.filter(pk=revoked_grant.pk).exists())
+            self.assertEqual(restored_grant_model.objects.count(), 1)
         finally:
             MigrationExecutor(connection).migrate(latest)

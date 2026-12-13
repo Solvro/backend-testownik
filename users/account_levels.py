@@ -243,6 +243,8 @@ def _get_existing_grant(
 
     existing = AccountLevelGrant.objects.filter(source=source, source_ref=source_ref).first()
     if existing is not None:
+        if existing.revoked_at is not None:
+            raise ValidationError({"source_ref": "This source_ref belongs to a revoked grant."})
         if existing.user_id != user.id:
             raise ValidationError({"source_ref": "This source_ref is already used for another user."})
         if existing.level != level:

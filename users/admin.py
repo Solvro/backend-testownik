@@ -244,6 +244,12 @@ class UserAdmin(ModelAdmin):
     def get_queryset(self, request):
         return annotate_effective_account_level(super().get_queryset(request))
 
+    def get_deleted_objects(self, objs, request):
+        deleted_objects, model_count, perms_needed, protected = super().get_deleted_objects(objs, request)
+        if self.has_delete_permission(request):
+            perms_needed.discard(AccountLevelGrant._meta.verbose_name)
+        return deleted_objects, model_count, perms_needed, protected
+
     @admin.display(description="Account level", ordering="_effective_account_level_rank")
     def effective_account_level(self, obj: User) -> str:
         return get_effective_account_level(obj).value

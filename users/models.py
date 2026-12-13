@@ -244,11 +244,12 @@ class User(AbstractBaseUser, PermissionsMixin):
     def get_full_name(self):
         return self.full_name
 
-    def refresh_from_db(self, *args, **kwargs):
-        super().refresh_from_db(*args, **kwargs)
-        for attr in ACCOUNT_LEVEL_CACHE_ATTRS:
-            if hasattr(self, attr):
-                delattr(self, attr)
+    def refresh_from_db(self, using=None, fields=None, from_queryset=None):
+        super().refresh_from_db(using=using, fields=fields, from_queryset=from_queryset)
+        if fields is None or "account_level_grants" in fields:
+            for attr in ACCOUNT_LEVEL_CACHE_ATTRS:
+                if hasattr(self, attr):
+                    delattr(self, attr)
 
 
 class UserSettings(models.Model):

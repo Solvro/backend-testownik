@@ -30,12 +30,14 @@ def restore_user_account_levels_from_grants(apps, schema_editor):
 
     level_rank = {"basic": 0, "silver": 1, "gold": 2}
     best_level_by_user = {}
-    indefinite_grants = AccountLevelGrant.objects.filter(
+    legacy_grants = AccountLevelGrant.objects.filter(
+        source="admin",
+        source_ref__startswith="legacy-account-level:",
         revoked_at__isnull=True,
         expires_at__isnull=True,
         level__in=("silver", "gold"),
     ).values_list("user_id", "level")
-    for user_id, level in indefinite_grants.iterator(chunk_size=500):
+    for user_id, level in legacy_grants.iterator(chunk_size=500):
         current = best_level_by_user.get(user_id, "basic")
         if level_rank[level] > level_rank[current]:
             best_level_by_user[user_id] = level

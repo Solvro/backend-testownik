@@ -54,6 +54,39 @@ class UserAdminEffectiveAccountLevelTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Account level grants")
 
+    def test_superuser_can_delete_user_with_grants_while_direct_grant_delete_stays_blocked(self):
+        grant = AccountLevelGrant.objects.get(user=self.gold_user)
+
+        # Direct grant deletion stays forbidden
+        direct_delete = self.client.post(
+            reverse("admin:users_accountlevelgrant_delete", args=[grant.pk]), {"post": "yes"}
+        )
+        self.assertEqual(direct_delete.status_code, 403)
+        self.assertTrue(AccountLevelGrant.objects.filter(pk=grant.pk).exists())
+
+        # Deleting a user with active grants succeeds via UserAdmin delete view
+        delete_url = reverse("admin:users_user_delete", args=[self.gold_user.pk])
+        confirm = self.client.get(delete_url)
+        self.assertEqual(confirm.status_code, 200)
+        self.assertFalse(confirm.context["perms_lacking"])
+
+        response = self.client.post(delete_url, {"post": "yes"})
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(User.objects.filter(pk=self.gold_user.pk).exists())
+        self.assertFalse(AccountLevelGrant.objects.filter(pk=grant.pk).exists())
+
+        # Bulk delete_selected action also succeeds for users with revoked grants
+        bulk_response = self.client.post(
+            reverse("admin:users_user_changelist"),
+            {
+                "action": "delete_selected",
+                helpers.ACTION_CHECKBOX_NAME: [str(self.revoked_gold_user.pk)],
+                "post": "yes",
+            },
+        )
+        self.assertEqual(bulk_response.status_code, 302)
+        self.assertFalse(User.objects.filter(pk=self.revoked_gold_user.pk).exists())
+
 
 class AccountLevelGrantAdminRevokeTests(TestCase):
     def setUp(self):

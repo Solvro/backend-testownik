@@ -213,6 +213,15 @@ class AccountLevelStateTests(TestCase):
         self.assertEqual(get_effective_account_level(annotated_user), AccountLevel.BASIC)
         self.assertEqual(get_effective_account_level(prefetched_user), AccountLevel.BASIC)
 
+    def test_loading_deferred_field_preserves_prefetched_grants(self):
+        self._grant(AccountLevel.GOLD, expires_at=None)
+        user = User.objects.defer("first_name").prefetch_related(active_grants_prefetch()).get(pk=self.user.pk)
+
+        _ = user.first_name
+
+        self.assertTrue(hasattr(user, "_active_account_level_grants"))
+        self.assertEqual(get_effective_account_level(user), AccountLevel.GOLD)
+
     def test_revoked_grants_are_ignored_in_state_annotation_and_prefetch(self):
         admin = User.objects.create(email="revoker@example.com")
         grant = self._grant(AccountLevel.GOLD, expires_at=self.now + timedelta(days=5))
@@ -454,6 +463,26 @@ class AccountLevelGrantServiceTests(TestCase):
         )
 
         self.assertEqual(get_effective_account_level(stale_user), AccountLevel.GOLD)
+
+    def test_retrying_revoked_source_ref_is_rejected(self):
+        grant = grant_account_level(
+            self.user,
+            AccountLevel.GOLD,
+            AccountLevelGrantSource.ADMIN,
+            indefinite=True,
+            source_ref="revoked-retry-ref",
+        )
+        revoke_account_level_grant(grant, reason="Mistake")
+
+        with self.assertRaises(ValidationError) as error:
+            grant_account_level(
+                self.user,
+                AccountLevel.GOLD,
+                AccountLevelGrantSource.ADMIN,
+                indefinite=True,
+                source_ref="revoked-retry-ref",
+            )
+        self.assertIn("source_ref", error.exception.message_dict)
 
     def test_revoke_account_level_grant_updates_fields_and_clears_cache(self):
         admin = User.objects.create(email="admin-revoke@example.com")
