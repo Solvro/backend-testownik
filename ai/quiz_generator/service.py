@@ -484,7 +484,7 @@ def _report_quietly(report, *args, **fields):
     try:
         report(*args, **fields)
     except _JobGone:
-        pass
+        pass  # The calls are already paid for: go on recording them, and _save_result still stores the quiz.
     except Exception:
         logger.exception("Could not report quiz generation progress")
 

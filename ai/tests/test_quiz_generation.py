@@ -1246,8 +1246,10 @@ def form_xobject_pdf(*, invocations=5000, text_ops=1000) -> bytes:
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-        b"/Resources << /Font << /F1 3 0 R >> /XObject << /X0 6 0 R >> >> /Contents 5 0 R >>",
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 3 0 R >> /XObject << /X0 6 0 R >> >> /Contents 5 0 R >>"
+        ),
         b"<< /Length %d >>\nstream\n%s\nendstream" % (len(page), page),
         b"<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
         b"/Length %d >>\nstream\n%s\nendstream" % (len(form), form),
@@ -1434,9 +1436,11 @@ def font_table_pdf(*, font_refs: int) -> bytes:
         + fonts
         + b" >> >> /Contents 6 0 R >>",
         b"<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [5 0 R] >>",
-        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X "
-        b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
-        b"/W [0 65535 500 65536 99998 500] >>",
+        (
+            b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X "
+            b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
+            b"/W [0 65535 500 65536 99998 500] >>"
+        ),
         b"<< /Length 22 >>\nstream\nBT /F0 12 Tf (a) Tj ET\nendstream",
     ]
     output = io.BytesIO()
