@@ -36,9 +36,7 @@ from users.models import AccountLevel, AccountLevelGrant, AccountLevelGrantSourc
 
 class AIUsageServicesTests(TestCase):
     def setUp(self):
-        self.user = User.objects.create_user(
-            email="usage@example.com", account_type=AccountType.EMAIL, account_level=AccountLevel.BASIC
-        )
+        self.user = User.objects.create_user(email="usage@example.com", account_type=AccountType.EMAIL)
         self.settings = AIUsageSettings.load()
 
     def test_override_replaces_matrix_and_can_disable_one_window(self):

@@ -34,6 +34,13 @@ class AccountLevelGrantSource(models.TextChoices):
     GIVEAWAY = "giveaway", "Giveaway"
 
 
+ACCOUNT_LEVEL_CACHE_ATTRS = (
+    "_account_level_state_cache",
+    "_active_account_level_grants",
+    "_effective_account_level",
+)
+
+
 SEX_TO_GENDER = {
     Sex.MALE: "male",
     Sex.FEMALE: "female",
@@ -86,12 +93,6 @@ class User(AbstractBaseUser, PermissionsMixin):
         choices=AccountType.choices,
         default=AccountType.EMAIL,
         help_text="Determines the user's account type and associated permissions",
-    )
-    account_level = models.CharField(
-        max_length=10,
-        choices=AccountLevel.choices,
-        default=AccountLevel.BASIC,
-        help_text="Represents the user's account level tier",
     )
     student_number = models.CharField(max_length=6, blank=True)
     usos_id = models.IntegerField(null=True, blank=True)
@@ -242,6 +243,12 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     def get_full_name(self):
         return self.full_name
+
+    def refresh_from_db(self, *args, **kwargs):
+        super().refresh_from_db(*args, **kwargs)
+        for attr in ACCOUNT_LEVEL_CACHE_ATTRS:
+            if hasattr(self, attr):
+                delattr(self, attr)
 
 
 class UserSettings(models.Model):
@@ -421,11 +428,12 @@ class EmailLoginToken(models.Model):
 
 class AccountLevelGrant(models.Model):
     """
-    A Silver/Gold level granted to a user on top of their permanent `User.account_level`.
+    A Silver/Gold level granted to a user.
 
-    A grant is active while `starts_at <= now < expires_at`; `expires_at = NULL` means it never expires.
-    The effective level of a user is the highest of the permanent level and all active grants.
-    Grants never change `User.account_level` and never replace each other.
+    A grant is active while `revoked_at IS NULL` and `starts_at <= now < expires_at`;
+    `expires_at = NULL` means it never expires (an indefinite/permanent grant).
+    The effective level of a user is the highest of all active grants, or `basic` if none are active.
+    Grants never replace each other and are kept for audit history when expired or revoked.
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -449,10 +457,15 @@ class AccountLevelGrant(models.Model):
     created_by = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True, related_name="created_account_level_grants"
     )
+    revoked_at = models.DateTimeField(null=True, blank=True, help_text="When the grant was revoked early.")
+    revoked_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name="revoked_account_level_grants"
+    )
+    revoked_reason = models.CharField(max_length=500, blank=True)
 
     class Meta:
         ordering = ("-created_at",)
-        indexes = [models.Index(fields=["user", "expires_at"], name="account_grant_user_expires_idx")]
+        indexes = [models.Index(fields=["user", "revoked_at", "expires_at"], name="account_grant_user_active_idx")]
         constraints = [
             models.CheckConstraint(
                 condition=Q(level__in=[AccountLevel.SILVER, AccountLevel.GOLD]),
@@ -471,4 +484,9 @@ class AccountLevelGrant(models.Model):
         permissions = [("manage_account_levels", "Can manage account levels")]
 
     def __str__(self):
-        return f"{self.level} for {self.user_id} until {self.expires_at.isoformat() if self.expires_at else 'never'}"
+        status = (
+            f"revoked {self.revoked_at.isoformat()}"
+            if self.revoked_at
+            else (f"until {self.expires_at.isoformat()}" if self.expires_at else "indefinite")
+        )
+        return f"{self.level} for {self.user_id} ({status})"

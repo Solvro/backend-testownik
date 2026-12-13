@@ -5,6 +5,7 @@ from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
+from users.account_levels import get_effective_account_level
 from users.models import AccountLevel, AccountLevelGrant, AccountLevelGrantSource, User
 
 
@@ -163,6 +164,117 @@ class AccountLevelGrantApiTests(APITestCase):
         self.assertEqual(response.data["id"], str(grant.pk))
         self.assertIn("created_by_email", response.data)
         self.assertIsNone(response.data["created_by_email"])
+        self.assertIn("revoked_at", response.data)
+        self.assertIsNone(response.data["revoked_at"])
+        self.assertIn("revoked_by_email", response.data)
+        self.assertIsNone(response.data["revoked_by_email"])
+        self.assertEqual(response.data["revoked_reason"], "")
+
+    def test_revoke_grant_marks_revoked_and_reverts_effective_level(self):
+        grant = AccountLevelGrant.objects.create(
+            user=self.user,
+            level=AccountLevel.GOLD,
+            source=AccountLevelGrantSource.ADMIN,
+            starts_at=timezone.now() - timedelta(minutes=1),
+            expires_at=None,
+        )
+        self.assertEqual(get_effective_account_level(self.user), AccountLevel.GOLD)
+
+        revoke_url = reverse(
+            "account_level_grant_revoke",
+            kwargs={"user_pk": self.user.pk, "grant_id": grant.pk},
+        )
+        response = self.client.post(revoke_url, {"reason": "Granted to wrong account"}, format="json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNotNone(response.data["revoked_at"])
+        self.assertEqual(response.data["revoked_by"], self.manager.pk)
+        self.assertEqual(response.data["revoked_by_email"], self.manager.email)
+        self.assertEqual(response.data["revoked_reason"], "Granted to wrong account")
+
+        self.user.refresh_from_db()
+        self.assertEqual(get_effective_account_level(self.user), AccountLevel.BASIC)
+
+    def test_revoke_without_body_and_future_grant_succeeds(self):
+        grant = AccountLevelGrant.objects.create(
+            user=self.user,
+            level=AccountLevel.SILVER,
+            source=AccountLevelGrantSource.REWARD,
+            starts_at=timezone.now() + timedelta(days=5),
+            expires_at=timezone.now() + timedelta(days=15),
+        )
+        revoke_url = reverse(
+            "account_level_grant_revoke",
+            kwargs={"user_pk": self.user.pk, "grant_id": grant.pk},
+        )
+
+        response = self.client.post(revoke_url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNotNone(response.data["revoked_at"])
+        self.assertEqual(response.data["revoked_reason"], "")
+
+    def test_revoke_rejects_already_revoked_and_expired_grants(self):
+        active_grant = AccountLevelGrant.objects.create(
+            user=self.user,
+            level=AccountLevel.SILVER,
+            source=AccountLevelGrantSource.ADMIN,
+            starts_at=timezone.now() - timedelta(minutes=1),
+        )
+        revoke_url = reverse(
+            "account_level_grant_revoke",
+            kwargs={"user_pk": self.user.pk, "grant_id": active_grant.pk},
+        )
+        self.assertEqual(self.client.post(revoke_url, {}, format="json").status_code, 200)
+
+        second_response = self.client.post(revoke_url, {}, format="json")
+        self.assertEqual(second_response.status_code, 400)
+        self.assertIn("grant", second_response.data)
+
+        expired_grant = AccountLevelGrant.objects.create(
+            user=self.user,
+            level=AccountLevel.SILVER,
+            source=AccountLevelGrantSource.ADMIN,
+            starts_at=timezone.now() - timedelta(days=2),
+            expires_at=timezone.now() - timedelta(days=1),
+        )
+        expired_url = reverse(
+            "account_level_grant_revoke",
+            kwargs={"user_pk": self.user.pk, "grant_id": expired_grant.pk},
+        )
+        expired_response = self.client.post(expired_url, {}, format="json")
+        self.assertEqual(expired_response.status_code, 400)
+        self.assertIn("grant", expired_response.data)
+
+    def test_revoke_is_scoped_to_user_and_requires_permission(self):
+        grant = AccountLevelGrant.objects.create(
+            user=self.user,
+            level=AccountLevel.GOLD,
+            source=AccountLevelGrantSource.ADMIN,
+            starts_at=timezone.now() - timedelta(minutes=1),
+        )
+        other_user = User.objects.create_user(email="other-revoke@example.com", password="pass")
+        wrong_user_url = reverse(
+            "account_level_grant_revoke",
+            kwargs={"user_pk": other_user.pk, "grant_id": grant.pk},
+        )
+        self.assertEqual(self.client.post(wrong_user_url, {}, format="json").status_code, 404)
+
+        revoke_url = reverse(
+            "account_level_grant_revoke",
+            kwargs={"user_pk": self.user.pk, "grant_id": grant.pk},
+        )
+        non_manager = User.objects.create_user(email="non-manager-revoke@example.com", password="pass")
+        self.client.force_authenticate(non_manager)
+        self.assertEqual(self.client.post(revoke_url, {}, format="json").status_code, 403)
+
+        permission = Permission.objects.get(content_type__app_label="users", codename="manage_account_levels")
+        non_manager.user_permissions.add(permission)
+        non_manager = User.objects.get(pk=non_manager.pk)
+        self.client.force_authenticate(non_manager)
+        response = self.client.post(revoke_url, {"reason": "Manager revoke"}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["revoked_by_email"], non_manager.email)
 
     def test_non_manager_cannot_list_or_grant(self):
         non_manager = User.objects.create_user(email="non-manager@example.com", password="pass")
