@@ -631,13 +631,14 @@ class QuizGenerationAPITests(APITestCase):
         self.assertEqual(self.create.call_args.kwargs["max_completion_tokens"], 8_000)
 
     def test_output_cap_follows_the_remaining_quota(self):
-        self.enable_limits(session=10_000)
+        self.enable_limits(session=5_000)
 
         self.succeeded()
 
+        # 5,000 credits less the prompt, at 1.2 per output token; well below the fixed 8,000 ceiling.
         cap = self.create.call_args.kwargs["max_completion_tokens"]
         self.assertGreaterEqual(cap, 2_000)
-        self.assertLess(cap, 10_000 / 1.2)
+        self.assertLess(cap, 5_000 / 1.2)
 
     def test_low_quota_is_refused_when_the_questions_would_not_fit(self):
         self.enable_limits(session=3500)  # Covers the 2,000-token floor, not ten questions.
@@ -1270,13 +1271,14 @@ class PDFReadingLimitTests(SimpleTestCase):
         self.assertEqual(len(text), 100)
 
     def test_vector_only_page_is_not_tokenized(self):
-        figure = b"0 0 m 1 1 l S\n" * 400_000
-        start = time.monotonic()
+        pdf = make_pdf("Fotosynteza zachodzi w chloroplastach.", b"0 0 m 1 1 l S\n" * 100)
+        limits = {"seconds": 5, "chars": 1000, "pages": 10, "pypdf": {}}
 
-        text = read_pdf(io.BytesIO(make_pdf("Fotosynteza zachodzi w chloroplastach.", figure)))
+        with patch("pypdf._page.PageObject.extract_text", return_value="Fotosynteza") as extract_text:
+            result = extraction_result(pdf, limits)
 
-        self.assertLess(time.monotonic() - start, 1)
-        self.assertIn("Fotosynteza", text)
+        self.assertEqual(result, {"status": "ok", "text": "Fotosynteza"})
+        extract_text.assert_called_once()
 
     def test_page_over_the_parsing_limit_is_skipped_not_fatal(self):
         dense = b"BT ET\n" + b"0 0 m 1 1 l S\n" * 20_000

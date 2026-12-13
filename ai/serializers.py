@@ -626,4 +626,4 @@ class QuizGenerationJobSummarySerializer(QuizGenerationJobSerializer):
 
 
 class QuizGenerationInProgressSerializer(QuizGenerationErrorSerializer):
-    job_id = serializers.UUIDField()
+    job_id = serializers.UUIDField(allow_null=True, help_text="Null when that job has finished in the meantime.")
