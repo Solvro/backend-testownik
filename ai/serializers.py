@@ -508,13 +508,18 @@ class GenerateQuizFromPDFSerializer(serializers.Serializer):
         help_text=f"1–{MAX_PDF_FILES} PDFs, each at most {MAX_PDF_SIZE_MB} MB and {MAX_TOTAL_PDF_SIZE_MB} MB together. "
         "Repeat the field to send several files.",
     )
-    question_count = serializers.IntegerField(min_value=1, max_value=MAX_GENERATED_QUESTIONS, default=10)
+    question_count = serializers.IntegerField(
+        min_value=1,
+        max_value=MAX_GENERATED_QUESTIONS,
+        default=10,
+        help_text="The quiz may have fewer questions, e.g. when the PDFs hold too little text.",
+    )
     difficulty = serializers.ChoiceField(choices=("easy", "medium", "hard"), default="medium")
     model = serializers.CharField(
         max_length=100,
         required=False,
         allow_blank=True,
-        help_text="Silver and gold accounts only: an OpenAI model id from /api/ai/models/. "
+        help_text="Silver and gold accounts only: an OpenAI or Anthropic model id from /api/ai/models/. "
         "Defaults to the saved model preference; other accounts always use the default model.",
     )
 

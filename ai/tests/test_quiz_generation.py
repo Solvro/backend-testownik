@@ -10,6 +10,7 @@ import anthropic
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
+from django.db import DataError, OperationalError
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from openai import APIConnectionError, APITimeoutError
@@ -30,7 +31,7 @@ from ai.quiz_generator.chunking import chunk_by_tokens, count_tokens, plan_chunk
 from ai.quiz_generator.errors import QuizGenerationInputError, QuizGenerationUnavailable
 from ai.quiz_generator.pdf_reading import extraction_result, read_pdf
 from ai.quiz_generator.quiz_schema import Answer, Question, Quiz
-from ai.quiz_generator.service import run_quiz_generation_job
+from ai.quiz_generator.service import _with_reconnect, run_quiz_generation_job
 from users.models import AccountLevel, AccountLevelGrant, AccountLevelGrantSource, AccountType, User, UserSettings
 
 URL = "/api/ai/quiz-generation/"
@@ -311,6 +312,87 @@ class QuizGenerationAPITests(APITestCase):
         stale = AIQuizGenerationJob.objects.get(pk=stale_id)
         self.assertEqual((stale.status, stale.error_code), ("failed", "expired"))
 
+    def stale_job(self, *, status="running", age=timedelta(minutes=11)):
+        with patch("ai.quiz_generator.service._enqueue"):
+            job_id = self.post().data["id"]
+        moment = timezone.now() - age
+        AIQuizGenerationJob.objects.filter(pk=job_id).update(status=status, updated_at=moment, created_at=moment)
+        return job_id
+
+    def test_polling_fails_a_job_whose_worker_is_gone(self):
+        job_id = self.stale_job()
+
+        job = self.client.get(f"{URL}{job_id}/").data
+
+        self.assertEqual((job["status"], job["stage"], job["error"]["code"]), ("failed", "failed", "expired"))
+        self.assertFalse(AIQuizGenerationSource.objects.filter(data__isnull=False).exists())
+
+    def test_listing_fails_a_job_that_was_never_picked_up(self):
+        self.stale_job(status="queued", age=timedelta(minutes=31))
+
+        self.assertEqual([job["status"] for job in self.client.get(URL).data], ["failed"])
+
+    def test_polling_leaves_a_live_job_alone(self):
+        job_id = self.stale_job(status="queued", age=timedelta(minutes=29))
+
+        self.assertEqual(self.client.get(f"{URL}{job_id}/").data["status"], "queued")
+
+    def test_prune_expires_abandoned_jobs_and_deletes_old_ones(self):
+        old = self.stale_job(age=timedelta(days=8))
+        call_command("prune_ai_usage", verbosity=0)
+        self.assertFalse(AIQuizGenerationJob.objects.filter(pk=old).exists())
+
+        recent = self.stale_job(age=timedelta(days=1))
+        call_command("prune_ai_usage", dry_run=True, verbosity=0)
+        self.assertEqual(AIQuizGenerationJob.objects.get(pk=recent).status, "running")
+
+        call_command("prune_ai_usage", verbosity=0)
+        job = AIQuizGenerationJob.objects.get(pk=recent)
+        self.assertEqual((job.status, job.error_code), ("failed", "expired"))
+        self.assertIsNone(job.sources.get().data)
+
+    def test_a_slow_worker_still_hands_over_the_quiz_of_an_expired_job(self):
+        from ai.quiz_generator import service
+
+        record = service._record_chunk_usage
+
+        def expire_then_record(**kwargs):
+            AIQuizGenerationJob.objects.update(updated_at=timezone.now() - timedelta(minutes=11))
+            service.expire_stale_jobs(AIQuizGenerationJob.objects.all())
+            return record(**kwargs)
+
+        with patch("ai.quiz_generator.service._record_chunk_usage", side_effect=expire_then_record):
+            job = self.generate()
+
+        self.assertEqual((job["status"], job["stage"], job["error"]), ("succeeded", "done", None))
+        self.assertEqual(AIQuizGenerationJob.objects.get().error_code, "")
+
+    def test_a_job_expired_while_reading_makes_no_provider_calls(self):
+        def expire(*_args, **_kwargs):
+            AIQuizGenerationJob.objects.update(status="failed", error_code="expired")
+            return "Fotosynteza zachodzi w chloroplastach."
+
+        with patch("ai.quiz_generator.service.read_pdf", side_effect=expire):
+            self.failed("expired")
+
+        self.create.assert_not_called()
+
+    def test_a_result_that_cannot_be_saved_fails_the_job(self):
+        with patch("ai.quiz_generator.service._save_result", side_effect=DataError("unsupported")):
+            self.failed("internal_error")
+
+    def test_started_generations_are_throttled_across_processes(self):
+        for _ in range(5):
+            self.assertEqual(self.post().status_code, 202)
+            cache.clear()  # Another process has its own cache.
+
+        response = self.post()
+
+        self.assertEqual(response.status_code, 429)
+        self.assertTrue(0 < int(response["Retry-After"]) <= 60)
+        AIQuizGenerationJob.objects.update(created_at=timezone.now() - timedelta(minutes=2))
+        self.assertEqual(self.post().status_code, 202)
+
     def test_queue_failure_fails_the_job(self):
         with patch("ai.tasks.generate_quiz_task") as task:
             task.enqueue.side_effect = RuntimeError("down")
@@ -424,15 +506,22 @@ class QuizGenerationAPITests(APITestCase):
         self.assertFalse(AIQuizGenerationSource.objects.filter(data__isnull=False).exists())
 
     @patch("ai.quiz_generator.service.MAX_TEXT_CHARS", 30)
-    def test_pdfs_share_one_text_budget(self):
+    def test_a_long_first_pdf_leaves_text_budget_for_the_next(self):
         first = pdf_upload(make_pdf("Pierwszy plik ma dokladnie tyle tekstu."), name="a.pdf")
-        second = pdf_upload(make_pdf("Drugi plik nie powinien zostac przeczytany."), name="b.pdf")
+        second = pdf_upload(make_pdf("Drugi plik tez zostanie przeczytany."), name="b.pdf")
 
-        self.succeeded(pdf_files=[first, second])
+        self.succeeded(pdf_files=[first, second], question_count=2)
 
         prompts = " ".join(call.kwargs["messages"][1]["content"] for call in self.create.call_args_list)
         self.assertIn("Pierwszy plik", prompts)
-        self.assertNotIn("Drugi plik", prompts)
+        self.assertIn("Drugi plik", prompts)
+        self.assertNotIn("dokladnie", prompts)
+
+    def test_a_pdf_without_text_among_several_is_named(self):
+        job = self.failed("no_text", pdf_files=[pdf_upload(), pdf_upload(make_pdf(""), name="skan.pdf")])
+
+        self.assertTrue(job["error"]["message"].startswith("skan.pdf: "))
+        self.create.assert_not_called()
 
     # Model choice
 
@@ -549,6 +638,28 @@ class QuizGenerationAPITests(APITestCase):
         cap = self.create.call_args.kwargs["max_completion_tokens"]
         self.assertGreaterEqual(cap, 2_000)
         self.assertLess(cap, 10_000 / 1.2)
+
+    def test_low_quota_is_refused_when_the_questions_would_not_fit(self):
+        self.enable_limits(session=3500)  # Covers the 2,000-token floor, not ten questions.
+
+        self.assertEqual(self.post(question_count=1).status_code, 202)
+        self.events().delete()
+        response = self.post(question_count=20)
+
+        self.assertEqual((response.status_code, response.data["exceeded_window"]), (429, "input"))
+
+    def test_many_questions_from_one_short_chunk_are_split_over_calls(self):
+        text = [f"Zdanie numer {index} o fotosyntezie i chloroplastach. " * 3 for index in range(60)]
+        self.create.side_effect = lambda **_kwargs: completion(
+            generated_quiz(questions=[question(f"Pytanie {index}") for index in range(10)])
+        )
+
+        result = self.succeeded(pdf_files=pdf_upload(make_pdf(*text)), question_count=50)
+
+        self.assertEqual(len(result["questions"]), 50)
+        prompts = [call.kwargs["messages"][1]["content"] for call in self.create.call_args_list]
+        self.assertEqual(len(set(prompts)), 5)
+        self.assertTrue(all("question_count: 10\n" in prompt for prompt in prompts))
 
     # Success and usage
 
@@ -695,7 +806,26 @@ class QuizGenerationAPITests(APITestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(self.events().count(), 1)
 
-    def test_timed_out_call_is_charged_its_estimated_input(self):
+    @patch("ai.quiz_generator.chunking.MAX_TOKENS", 20)
+    def test_failed_progress_report_does_not_lose_usage_or_the_quiz(self):
+        from ai.quiz_generator import service
+
+        generate = service.generate_quiz_from_pdfs
+
+        def with_failing_report(*, report, **kwargs):
+            def failing(stage, progress, **fields):
+                if fields.get("calls_done") or stage == "finishing":
+                    raise RuntimeError("database is gone")
+                report(stage, progress, **fields)
+
+            return generate(report=failing, **kwargs)
+
+        with patch("ai.quiz_generator.service.generate_quiz_from_pdfs", side_effect=with_failing_report):
+            self.succeeded(pdf_files=pdf_upload(two_chapter_pdf()), question_count=2)
+
+        self.assertEqual(self.events().count(), 2)
+
+    def test_timed_out_call_is_charged_an_estimate(self):
         self.create.side_effect = APITimeoutError(request=MagicMock())
 
         self.failed("generation_failed")
@@ -703,7 +833,8 @@ class QuizGenerationAPITests(APITestCase):
         event = self.events().get()
         self.assertEqual(event.error, "APITimeoutError")
         self.assertGreater(event.input_tokens, 0)
-        self.assertGreater(event.credits, 0)
+        self.assertEqual(event.output_tokens, 2_000)
+        self.assertTrue(event.metadata["usage_estimated"])
 
     def test_malformed_usage_does_not_lose_the_result(self):
         malformed = completion(generated_quiz())
@@ -778,6 +909,20 @@ class QuizGenerationAPITests(APITestCase):
         result = self.succeeded()
 
         self.assertEqual([item["order"] for item in result["questions"][0]["answers"]], [1, 2])
+
+    def test_control_characters_are_removed_from_the_output(self):
+        dirty = question(
+            "Gdzie\x00 zachodzi?", answers=[answer("\x00"), answer("W\x00 liściu", True), answer("W\x1b korzeniu")]
+        )
+        dirty.explanation = "Bo\x00\ntak"
+        self.create.return_value = completion(generated_quiz(questions=[dirty], title="Foto\x00synteza"))
+
+        result = self.succeeded()
+
+        self.assertEqual(result["title"], "Fotosynteza")
+        [generated] = result["questions"]
+        self.assertEqual((generated["text"], generated["explanation"]), ("Gdzie zachodzi?", "Bo\ntak"))
+        self.assertEqual([item["text"] for item in generated["answers"]], ["W liściu", "W korzeniu"])
 
     def test_extra_questions_are_trimmed_to_the_requested_count(self):
         self.create.return_value = completion(generated_quiz(questions=[question(), question("Drugie pytanie")]))
@@ -956,7 +1101,7 @@ class QuizGenerationClaudeTests(APITestCase):
 
         self.assertEqual(self.event().error, "invalid_output")
 
-    def test_claude_timeout_is_charged_its_estimated_input(self):
+    def test_claude_timeout_is_charged_an_estimate(self):
         self.create.side_effect = anthropic.APITimeoutError(request=MagicMock())
 
         self.generate(model="claude-opus-5")
@@ -984,25 +1129,76 @@ class QuizGenerationClaudeTests(APITestCase):
         self.assertEqual(response.data["exceeded_window"], "model_unavailable")
 
 
+class QuizGenerationReconnectTests(SimpleTestCase):
+    def test_a_write_is_repeated_after_the_connection_dropped(self):
+        write = MagicMock(side_effect=[OperationalError("server closed the connection"), "saved"])
+
+        with patch("ai.quiz_generator.service.connection", MagicMock(in_atomic_block=False)) as connection:
+            self.assertEqual(_with_reconnect(write), "saved")
+
+        connection.close_if_unusable_or_obsolete.assert_called_once()
+
+    def test_other_errors_are_not_repeated(self):
+        write = MagicMock(side_effect=DataError("unsupported"))
+
+        with self.assertRaises(DataError):
+            _with_reconnect(write)
+
+        self.assertEqual(write.call_count, 1)
+
+
 class QuizGenerationChunkingTests(SimpleTestCase):
     def test_spreads_questions_over_all_chunks(self):
-        plan = plan_chunks(["a", "b", "c"], 7, max_calls=8)
+        plan = plan_chunks([["a", "b", "c"]], 7, max_calls=8, max_questions_per_call=10)
 
         self.assertEqual(plan, [("a", 3), ("b", 2), ("c", 2)])
 
     def test_samples_chunks_evenly_when_there_are_more_than_calls(self):
         chunks = [str(index) for index in range(10)]
 
-        plan = plan_chunks(chunks, 4, max_calls=8)
+        plan = plan_chunks([chunks], 4, max_calls=8, max_questions_per_call=10)
 
         self.assertEqual([chunk for chunk, _ in plan], ["0", "3", "6", "9"])
         self.assertEqual(sum(count for _, count in plan), 4)
 
     def test_caps_provider_calls(self):
-        plan = plan_chunks([str(index) for index in range(20)], 50, max_calls=8)
+        plan = plan_chunks([[str(index) for index in range(20)]], 50, max_calls=8, max_questions_per_call=10)
 
         self.assertEqual(len(plan), 8)
         self.assertEqual(sum(count for _, count in plan), 50)
+
+    def test_a_short_pdf_between_long_ones_is_covered(self):
+        documents = [[f"a{index}" for index in range(20)], ["b"], [f"c{index}" for index in range(20)]]
+
+        for question_count in (3, 10, 50):
+            plan = plan_chunks(documents, question_count, max_calls=8, max_questions_per_call=10)
+            self.assertIn("b", [chunk for chunk, _ in plan])
+            self.assertEqual(sum(count for _, count in plan), question_count)
+
+    def test_fewer_questions_than_documents_use_distinct_documents(self):
+        plan = plan_chunks([["a"], ["b"], ["c"], ["d"], ["e"]], 3, max_calls=8, max_questions_per_call=10)
+
+        self.assertEqual(plan, [("a", 1), ("c", 1), ("e", 1)])
+
+    def test_a_single_chunk_is_split_so_no_call_gets_too_many_questions(self):
+        text = " ".join(f"Zdanie numer {index} o fotosyntezie." for index in range(200))
+
+        plan = plan_chunks([[text]], 50, max_calls=8, max_questions_per_call=10)
+
+        self.assertEqual([count for _, count in plan], [10] * 5)
+        self.assertEqual(" ".join(chunk for chunk, _ in plan), text)
+        self.assertTrue(all(chunk.endswith(".") for chunk, _ in plan))
+
+    def test_a_text_too_short_to_split_gets_fewer_questions(self):
+        plan = plan_chunks([["Fotosynteza zachodzi w chloroplastach."]], 50, max_calls=8, max_questions_per_call=10)
+
+        self.assertEqual(plan, [("Fotosynteza zachodzi w chloroplastach.", 10)])
+
+    def test_text_without_separators_can_be_split(self):
+        plan = plan_chunks([["ąćę" * 1000]], 20, max_calls=8, max_questions_per_call=10)
+
+        self.assertEqual("".join(chunk for chunk, _ in plan), "ąćę" * 1000)
+        self.assertEqual([count for _, count in plan], [10, 10])
 
     @patch("ai.quiz_generator.chunking.MAX_TOKENS", 40)
     @patch("ai.quiz_generator.chunking.SLICE_TOKENS", 30)

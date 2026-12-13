@@ -1,4 +1,7 @@
+from datetime import timedelta
+
 from django.db.models import Prefetch
+from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, PolymorphicProxySerializer, extend_schema, extend_schema_view
 from rest_framework import generics, status, viewsets
@@ -25,7 +28,7 @@ from .models import (
 )
 from .permissions import CanManageAILimits, HasAIStatsPermission
 from .quiz_generator.errors import QuizGenerationError, QuizGenerationInProgress, QuizGenerationQuotaExceeded
-from .quiz_generator.service import start_quiz_generation
+from .quiz_generator.service import expire_stale_jobs, start_quiz_generation
 from .selectors import get_admin_stats, get_admin_users
 from .serializers import (
     AdminPermissionsSerializer,
@@ -367,8 +370,40 @@ class AdminStatsView(generics.GenericAPIView):
 
 
 class QuizGenerationThrottle(UserRateThrottle):
+    """Limits requests per server process, and started generations across all of them.
+
+    The cache behind UserRateThrottle is local to a process, so the jobs in the
+    database are counted as well.
+    """
+
     scope = "ai_quiz_generation"
     rate = "5/m"
+
+    def allow_request(self, request, view):
+        self.db_wait = None
+        if not super().allow_request(request, view):
+            return False
+        now = timezone.now()
+        window = timedelta(seconds=self.duration)
+        started = list(
+            AIQuizGenerationJob.objects.filter(user=request.user, created_at__gt=now - window)
+            .order_by("-created_at")
+            .values_list("created_at", flat=True)[: self.num_requests]
+        )
+        if len(started) < self.num_requests:
+            return True
+        self.db_wait = (started[-1] + window - now).total_seconds()
+        return False
+
+    def wait(self):
+        return super().wait() if self.db_wait is None else self.db_wait
+
+
+def _own_generation_jobs(user):
+    """The user's jobs without their uploads, after failing those whose worker is gone."""
+    jobs = AIQuizGenerationJob.objects.filter(user=user)
+    expire_stale_jobs(jobs)
+    return jobs.prefetch_related(Prefetch("sources", AIQuizGenerationSource.objects.defer("data")))
 
 
 class GenerateQuizView(generics.GenericAPIView):
@@ -386,11 +421,7 @@ class GenerateQuizView(generics.GenericAPIView):
 
     @extend_schema(responses={status.HTTP_200_OK: QuizGenerationJobSummarySerializer(many=True)})
     def get(self, request):
-        jobs = (
-            AIQuizGenerationJob.objects.filter(user=request.user)
-            .defer("result")
-            .prefetch_related(Prefetch("sources", AIQuizGenerationSource.objects.defer("data")))[: self.recent_jobs]
-        )
+        jobs = _own_generation_jobs(request.user).defer("result")[: self.recent_jobs]
         return Response(QuizGenerationJobSummarySerializer(jobs, many=True).data)
 
     @extend_schema(
@@ -452,7 +483,7 @@ class GenerateQuizView(generics.GenericAPIView):
             )
         except QuizGenerationError as error:
             return Response({"code": error.code, "detail": error.message}, status=error.status_code)
-        job.refresh_from_db()  # Inline task backends may already have finished it.
+        job = _own_generation_jobs(request.user).get(pk=job.pk)  # Inline task backends may have finished it.
         return Response(QuizGenerationJobSerializer(job).data, status=status.HTTP_202_ACCEPTED)
 
 
@@ -464,6 +495,4 @@ class QuizGenerationJobView(generics.RetrieveAPIView):
     lookup_url_kwarg = "job_id"
 
     def get_queryset(self):
-        return AIQuizGenerationJob.objects.filter(user=self.request.user).prefetch_related(
-            Prefetch("sources", AIQuizGenerationSource.objects.defer("data"))
-        )
+        return _own_generation_jobs(self.request.user)

@@ -80,8 +80,13 @@ def _anthropic_usage(message) -> dict:
     }
 
 
+def _timed_out(index, error, estimated_usage) -> ChunkResult:
+    # The provider bills the prompt and what it wrote before we gave up, without telling us: charge an estimate.
+    return ChunkResult(index=index, usage=dict(estimated_usage or {}), usage_estimated=True, error=type(error).__name__)
+
+
 def generate_with_openai(
-    *, client, model, index, chunk, question_count, difficulty, max_output_tokens, estimated_input_tokens=0
+    *, client, model, index, chunk, question_count, difficulty, max_output_tokens, estimated_usage=None
 ) -> ChunkResult:
     try:
         completion = client.chat.completions.create(
@@ -94,8 +99,7 @@ def generate_with_openai(
             max_completion_tokens=max_output_tokens,
         )
     except openai.APITimeoutError as error:
-        # The provider may have processed the prompt without reporting usage: charge its estimate.
-        return ChunkResult(index=index, usage={"input_tokens": estimated_input_tokens}, error=type(error).__name__)
+        return _timed_out(index, error, estimated_usage)
     except Exception as error:  # Provider and network errors must not escape the worker pool.
         return ChunkResult(index=index, error=type(error).__name__)
 
@@ -118,7 +122,7 @@ def generate_with_openai(
 
 
 def generate_with_anthropic(
-    *, client, model, index, chunk, question_count, difficulty, max_output_tokens, estimated_input_tokens=0
+    *, client, model, index, chunk, question_count, difficulty, max_output_tokens, estimated_usage=None
 ) -> ChunkResult:
     try:
         message = client.messages.create(
@@ -130,7 +134,7 @@ def generate_with_anthropic(
             output_config={"format": ANTHROPIC_OUTPUT_FORMAT},
         )
     except anthropic.APITimeoutError as error:
-        return ChunkResult(index=index, usage={"input_tokens": estimated_input_tokens}, error=type(error).__name__)
+        return _timed_out(index, error, estimated_usage)
     except Exception as error:  # Provider and network errors must not escape the worker pool.
         return ChunkResult(index=index, error=type(error).__name__)
 

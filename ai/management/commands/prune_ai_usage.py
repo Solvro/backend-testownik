@@ -12,6 +12,7 @@ from ai.models import (
     AIUsageDailyAggregate,
     AIUsageEvent,
 )
+from ai.quiz_generator.service import expire_stale_jobs, stale_jobs_filter
 
 DEFAULT_USAGE_RETENTION_DAYS = 90
 DEFAULT_CHAT_HISTORY_RETENTION_DAYS = 180
@@ -127,14 +128,18 @@ class Command(BaseCommand):
         chat_cutoff = timezone.now() - timedelta(days=chat_history_retention_days)
         chat_rows = AIChatConversation.objects.filter(updated_at__lt=chat_cutoff)
         grant_rows = AIFallbackGrant.objects.filter(issued_at__lt=usage_cutoff)
+        now = timezone.now()
+        # A job whose worker died stays active until someone looks at it, and would keep its PDFs until then.
+        stale_jobs = AIQuizGenerationJob.objects.filter(stale_jobs_filter(now))
         job_rows = AIQuizGenerationJob.objects.filter(
-            created_at__lt=timezone.now() - timedelta(days=quiz_generation_retention_days)
-        ).exclude(status__in=AIQuizGenerationJob.ACTIVE_STATUSES)
+            ~Q(status__in=AIQuizGenerationJob.ACTIVE_STATUSES) | stale_jobs_filter(now),
+            created_at__lt=now - timedelta(days=quiz_generation_retention_days),
+        )
         if options["dry_run"]:
             self.stdout.write(
                 f"Would roll up {old_events.count()} events into {rows.count()} rows, "
                 f"prune {chat_rows.count()} conversations, {grant_rows.count()} fallback grants "
-                f"and {job_rows.count()} quiz generation jobs."
+                f"and {job_rows.count()} quiz generation jobs, and expire {stale_jobs.count()} abandoned ones."
             )
             return
         with transaction.atomic():
@@ -143,6 +148,7 @@ class Command(BaseCommand):
             _, deleted_events = old_events.delete()
             _, deleted_chats = chat_rows.delete()
             _, deleted_grants = grant_rows.delete()
+            expire_stale_jobs(AIQuizGenerationJob.objects.all())
             _, deleted_jobs = job_rows.delete()
             event_count = deleted_events.get(AIUsageEvent._meta.label, 0)
             chat_count = deleted_chats.get(AIChatConversation._meta.label, 0)

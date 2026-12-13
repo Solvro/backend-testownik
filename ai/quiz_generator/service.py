@@ -15,7 +15,8 @@ from datetime import timedelta
 from uuid import uuid4
 
 from django.conf import settings
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, InterfaceError, OperationalError, connection, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from ai.models import AIQuizGenerationJob, AIQuizGenerationSource, AIUsageScope
@@ -48,9 +49,14 @@ Status = AIQuizGenerationJob.Status
 MAX_PROVIDER_CALLS = 8
 # Output ceiling per call, reasoning tokens included, sized to finish within the provider timeout.
 # A call gets less when the quota cannot cover it, and check_quota refuses the request when a call
-# would get less than the minimum a usable quiz needs.
+# would get less than its questions need (see _output_tokens_needed).
 MAX_OUTPUT_TOKENS_PER_CALL = 8_000
 MIN_OUTPUT_TOKENS_PER_CALL = 2_000
+# A Polish question with four answers and an explanation takes about 200 tokens.
+OUTPUT_TOKENS_PER_QUESTION = 300
+OUTPUT_TOKENS_OVERHEAD = 1_000
+# Leaves at least half of the ceiling for reasoning and for longer questions.
+MAX_QUESTIONS_PER_CALL = 10
 # Accounts that may choose the model; everyone else gets QUIZ_GENERATION_MODEL.
 MODEL_CHOICE_LEVELS = (AccountLevel.SILVER, AccountLevel.GOLD)
 
@@ -115,25 +121,40 @@ def _drop_uploads(jobs) -> None:
     AIQuizGenerationSource.objects.filter(job__in=jobs, data__isnull=False).update(data=None)
 
 
-def _expire_stale_jobs(user):
+def stale_jobs_filter(now) -> Q:
+    """Active jobs whose worker is gone, or that no worker picked up in time."""
+    return Q(status=Status.RUNNING, updated_at__lt=now - STALE_RUNNING_AFTER) | Q(
+        status=Status.QUEUED, updated_at__lt=now - STALE_QUEUED_AFTER
+    )
+
+
+def expire_stale_jobs(jobs) -> int:
+    """Fail the stale jobs among ``jobs`` (a queryset) and forget their uploads."""
     now = timezone.now()
-    for status_, threshold, message in (
-        (Status.RUNNING, STALE_RUNNING_AFTER, "The generation stopped responding. Try again."),
-        (Status.QUEUED, STALE_QUEUED_AFTER, "The generation did not start in time. Try again."),
+    stale = list(jobs.filter(stale_jobs_filter(now)).values_list("id", flat=True))
+    if not stale:
+        return 0
+    expired = 0
+    for status_, message in (
+        (Status.RUNNING, "The generation stopped responding. Try again."),
+        (Status.QUEUED, "The generation did not start in time. Try again."),
     ):
-        stale = list(
-            Job.objects.filter(user=user, status=status_, updated_at__lt=now - threshold).values_list("id", flat=True)
+        # Repeat the condition: a job may have moved on since it was selected.
+        expired += Job.objects.filter(stale_jobs_filter(now), pk__in=stale, status=status_).update(
+            status=Status.FAILED,
+            stage=Stage.FAILED,
+            error_code="expired",
+            error_message=message,
+            finished_at=now,
+            updated_at=now,
         )
-        if stale:
-            Job.objects.filter(pk__in=stale).update(
-                status=Status.FAILED,
-                stage=Stage.FAILED,
-                error_code="expired",
-                error_message=message,
-                finished_at=now,
-                updated_at=now,
-            )
-            _drop_uploads(stale)
+    _drop_uploads(Job.objects.filter(pk__in=stale).exclude(status__in=Job.ACTIVE_STATUSES))
+    return expired
+
+
+def _output_tokens_needed(question_count: int) -> int:
+    """Output one call needs to answer with this many questions."""
+    return max(MIN_OUTPUT_TOKENS_PER_CALL, OUTPUT_TOKENS_OVERHEAD + OUTPUT_TOKENS_PER_QUESTION * question_count)
 
 
 def _read_uploads(pdf_files) -> list[tuple[str, bytes]]:
@@ -157,20 +178,20 @@ def start_quiz_generation(*, user, pdf_files, question_count, difficulty, model=
     requested_model = resolve_requested_model(user, model)
     uploads = _read_uploads(pdf_files)
 
-    # Refuse early when not even one minimal call fits the quota; the worker repeats the
-    # check with the real input estimate once it has read the PDF.
+    # Refuse early when not even one call fits the quota; the worker repeats the check with the
+    # real calls and input estimate once it has read the PDF.
     decision = check_quota(
         user,
         scope=AIUsageScope.QUIZ_GENERATION,
         requested_model=requested_model or settings.QUIZ_GENERATION_MODEL,
         available_providers=configured_providers(),
-        min_output_tokens=MIN_OUTPUT_TOKENS_PER_CALL,
+        min_output_tokens=_output_tokens_needed(min(question_count, MAX_QUESTIONS_PER_CALL)),
     )
     if not decision["allowed"]:
         raise QuizGenerationQuotaExceeded(decision)
 
     with transaction.atomic():
-        _expire_stale_jobs(user)
+        expire_stale_jobs(Job.objects.filter(user=user))
         try:
             with transaction.atomic():
                 job = Job.objects.create(
@@ -212,6 +233,21 @@ def _enqueue(job_id):
 # Worker side
 
 
+class _JobGone(Exception):
+    """The job was expired or deleted while the worker was still on it."""
+
+
+def _with_reconnect(write):
+    """Run a repeatable database write, once more on a new connection if the old one died during the provider calls."""
+    try:
+        return write()
+    except (InterfaceError, OperationalError):
+        if connection.in_atomic_block:
+            raise
+        connection.close_if_unusable_or_obsolete()
+        return write()
+
+
 def run_quiz_generation_job(job_id) -> None:
     """Run one queued job to completion; every outcome is written to the job row."""
     claimed = Job.objects.filter(pk=job_id, status=Status.QUEUED).update(
@@ -228,7 +264,11 @@ def run_quiz_generation_job(job_id) -> None:
     def report(stage, progress, **fields):
         if stage != Stage.READING_PDF:
             _drop_uploads([job.pk])  # The text has been read: the uploads are no longer needed.
-        Job.objects.filter(pk=job.pk).update(stage=stage, progress=progress, updated_at=timezone.now(), **fields)
+        updated = Job.objects.filter(pk=job.pk, status=Status.RUNNING).update(
+            stage=stage, progress=progress, updated_at=timezone.now(), **fields
+        )
+        if not updated:
+            raise _JobGone
 
     sources = [(source.name, bytes(source.data or b"")) for source in job.sources.order_by("order")]
     try:
@@ -240,6 +280,7 @@ def run_quiz_generation_job(job_id) -> None:
             requested_model=_model_for(job),
             report=report,
         )
+        _with_reconnect(lambda: _save_result(job, quiz))
     except QuizGenerationQuotaExceeded as error:
         _fail(
             job,
@@ -251,31 +292,42 @@ def run_quiz_generation_job(job_id) -> None:
         _fail(job, error.code, "AI features are not available for this account.")
     except QuizGenerationError as error:
         _fail(job, error.code, error.message)
+    except _JobGone:
+        logger.warning("Quiz generation job %s was expired or deleted before its provider calls", job.pk)
     except Exception:
         logger.exception("Quiz generation job %s failed", job.pk)
         _fail(job, "internal_error", "The quiz could not be generated. Try again later.")
-    else:
+    finally:
+        _with_reconnect(lambda: _drop_uploads([job.pk]))
+
+
+def _save_result(job, quiz):
+    # Whatever the status: a job expired while its worker was only slow still hands over the paid quiz.
+    with transaction.atomic():
         Job.objects.filter(pk=job.pk).update(
             status=Status.SUCCEEDED,
             stage=Stage.DONE,
             progress=PROGRESS[Stage.DONE],
             result=quiz,
+            error_code="",
+            error_message="",
+            error_details=None,
             finished_at=timezone.now(),
             updated_at=timezone.now(),
         )
-    finally:
-        _drop_uploads([job.pk])
 
 
 def _fail(job, code, message, details=None):
-    Job.objects.filter(pk=job.pk).update(
-        status=Status.FAILED,
-        stage=Stage.FAILED,
-        error_code=code,
-        error_message=message,
-        error_details=details,
-        finished_at=timezone.now(),
-        updated_at=timezone.now(),
+    _with_reconnect(
+        lambda: Job.objects.filter(pk=job.pk, status=Status.RUNNING).update(
+            status=Status.FAILED,
+            stage=Stage.FAILED,
+            error_code=code,
+            error_message=message,
+            error_details=details,
+            finished_at=timezone.now(),
+            updated_at=timezone.now(),
+        )
     )
 
 
@@ -283,25 +335,27 @@ def _no_report(*_args, **_kwargs):
     pass
 
 
-def _read_sources(sources, report) -> list[str]:
-    """Chunk each PDF on its own, in upload order, under one shared text budget."""
-    chunks = []
+def _read_sources(sources, report) -> list[list[str]]:
+    """Return the chunks of each PDF, in upload order, read under one shared text budget."""
+    documents = []
     chars_left = MAX_TEXT_CHARS
     reading, span = PROGRESS[Stage.READING_PDF], PROGRESS[Stage.CHECKING_QUOTA] - PROGRESS[Stage.READING_PDF]
     for position, (name, data) in enumerate(sources):
         report(Stage.READING_PDF, reading + span * position // len(sources), files_done=position)
-        if chars_left <= 0:
-            break
         try:
-            text = read_pdf(io.BytesIO(data), max_chars=chars_left)
+            # An equal share of what is left, so a long first file cannot use up the others' part.
+            text = read_pdf(io.BytesIO(data), max_chars=chars_left // (len(sources) - position))
+            # Chunks never span two files, so a provider call sees one document at a time.
+            chunks = chunk_by_tokens(split_blocks(text))
+            if not chunks:
+                raise QuizGenerationInputError("no_text", "The PDF contains no readable text.")
         except QuizGenerationInputError as error:
             if len(sources) > 1:  # Say which upload needs fixing.
                 raise QuizGenerationInputError(error.code, f"{name}: {error.message}") from error
             raise
         chars_left -= len(text)
-        # Chunks never span two files, so a provider call sees one document at a time.
-        chunks.extend(chunk_by_tokens(split_blocks(text)))
-    return chunks
+        documents.append(chunks)
+    return documents
 
 
 def generate_quiz_from_pdfs(
@@ -309,40 +363,48 @@ def generate_quiz_from_pdfs(
 ) -> dict:
     """Generate one quiz from one or more PDFs without saving it.
 
-    Chunks are sampled evenly across all uploads, so each document is covered
-    roughly in proportion to its length. Every provider call is recorded as its
+    Every document is covered, the longer ones by more calls (see plan_chunks),
+    unless fewer questions than documents are requested. Every provider call is recorded as its
     own usage event under a server-side request id, including calls whose
     output is unusable. The quiz is returned when at least one call produced
     questions.
     """
     _ensure_can_generate(user)  # Again in the worker: access may have changed while queued.
 
-    chunks = _read_sources(sources, report)
+    documents = _read_sources(sources, report)
     report(Stage.CHECKING_QUOTA, PROGRESS[Stage.CHECKING_QUOTA], files_done=len(sources))
-    plan = plan_chunks(chunks, question_count, MAX_PROVIDER_CALLS)
-    if not plan:
-        raise QuizGenerationInputError("no_text", "The PDFs contain no readable text.")
+    plan = plan_chunks(documents, question_count, MAX_PROVIDER_CALLS, MAX_QUESTIONS_PER_CALL)
 
     # The system prompt and the response schema are sent with every call.
     fixed_tokens = count_tokens(PROMPT_QUIZ_GENERATOR) + count_tokens(json.dumps(RESPONSE_FORMAT))
     input_tokens = [
         fixed_tokens + count_tokens(build_prompt(chunk, chunk_questions, difficulty)) for chunk, chunk_questions in plan
     ]
+    output_needed = [_output_tokens_needed(chunk_questions) for _, chunk_questions in plan]
+    requested_model = requested_model or settings.QUIZ_GENERATION_MODEL
     decision = check_quota(
         user,
         estimated_input_tokens=sum(input_tokens),
         scope=AIUsageScope.QUIZ_GENERATION,
-        requested_model=requested_model or settings.QUIZ_GENERATION_MODEL,
+        requested_model=requested_model,
         available_providers=configured_providers(),
-        min_output_tokens=MIN_OUTPUT_TOKENS_PER_CALL * len(plan),
+        min_output_tokens=sum(output_needed),
         max_output_tokens=MAX_OUTPUT_TOKENS_PER_CALL * len(plan),
     )
     if not decision["allowed"]:
         raise QuizGenerationQuotaExceeded(decision)
     model = decision["resolved_model"]
     provider = decision["resolved_provider"]
+    if model != requested_model:
+        logger.warning(
+            "Quiz generation model %s is not available for user %s; using %s", requested_model, user.pk, model
+        )
     client_factory, generate_quiz = adapter_for(provider)
-    max_output_tokens = min(MAX_OUTPUT_TOKENS_PER_CALL, decision["suggested_max_output_tokens"] // len(plan))
+    # Share the budget by need. check_quota admitted the sum of the needs, so every call gets at least its own.
+    budget = decision["suggested_max_output_tokens"]
+    max_output_tokens = [
+        min(MAX_OUTPUT_TOKENS_PER_CALL, budget * needed // sum(output_needed)) for needed in output_needed
+    ]
 
     generating = PROGRESS[Stage.GENERATING]
     span = PROGRESS[Stage.FINISHING] - generating
@@ -360,12 +422,12 @@ def generate_quiz_from_pdfs(
                 chunk=chunk,
                 question_count=chunk_questions,
                 difficulty=difficulty,
-                max_output_tokens=max_output_tokens,
-                estimated_input_tokens=input_tokens[index],
+                max_output_tokens=max_output_tokens[index],
+                estimated_usage={"input_tokens": input_tokens[index], "output_tokens": output_needed[index]},
             ): index
             for index, (chunk, chunk_questions) in enumerate(plan)
         }
-        # Neither an unexpected worker error nor a failed record may skip the remaining calls.
+        # No unexpected worker error, failed record or failed progress report may skip the remaining calls.
         for future in as_completed(futures):
             try:
                 result = future.result()
@@ -385,13 +447,14 @@ def generate_quiz_from_pdfs(
                 )
             except Exception:
                 logger.exception("Could not record usage of quiz generation %s chunk %s", generation_id, result.index)
-            report(
+            _report_quietly(
+                report,
                 Stage.GENERATING,
                 generating + span * len(results) // len(plan),
                 calls_done=len(results),
             )
 
-    report(Stage.FINISHING, PROGRESS[Stage.FINISHING])
+    _report_quietly(report, Stage.FINISHING, PROGRESS[Stage.FINISHING])
     failed = sorted({result.error for result in results if result.quiz is None})
     if failed:
         logger.warning(
@@ -412,21 +475,37 @@ def generate_quiz_from_pdfs(
     return quiz
 
 
+def _report_quietly(report, *args, **fields):
+    """Report progress after the provider calls were made: nothing here may lose their usage or their quiz."""
+    try:
+        report(*args, **fields)
+    except _JobGone:
+        pass
+    except Exception:
+        logger.exception("Could not report quiz generation progress")
+
+
 def _record_chunk_usage(*, user, model, provider, generation_id, result, question_count, difficulty):
     # Calls that failed without reported usage are still logged, so admin error counts include them.
-    record_usage(
-        user=user,
-        scope=AIUsageScope.QUIZ_GENERATION,
-        model=model,
-        request_id=f"quiz-generation:{generation_id}:{result.index}",
-        finish_reason=result.finish_reason[:100],
-        error=result.error,
-        metadata={
-            "generation_id": str(generation_id),
-            "provider": provider,
-            "chunk": result.index,
-            "question_count": question_count,
-            "difficulty": difficulty,
-        },
-        **result.usage,
+    metadata = {
+        "generation_id": str(generation_id),
+        "provider": provider,
+        "chunk": result.index,
+        "question_count": question_count,
+        "difficulty": difficulty,
+    }
+    if result.usage_estimated:
+        metadata["usage_estimated"] = True
+    # The request id makes the write repeatable: a second attempt cannot charge twice.
+    _with_reconnect(
+        lambda: record_usage(
+            user=user,
+            scope=AIUsageScope.QUIZ_GENERATION,
+            model=model,
+            request_id=f"quiz-generation:{generation_id}:{result.index}",
+            finish_reason=result.finish_reason[:100],
+            error=result.error,
+            metadata=metadata,
+            **result.usage,
+        )
     )
