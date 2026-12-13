@@ -8,29 +8,38 @@ from quizzes.models import (
     Question,
     QuestionType,
     Quiz,
+    QuizSession,
     QuizVersionSource,
 )
 from quizzes.serializers import (
     BulkCreateQuestionsSerializer,
+    FolderSerializer,
     QuestionSerializer,
     QuizMetaDataSerializer,
     QuizSerializer,
+    QuizSessionSerializer,
+    QuizStatsSerializer,
 )
 from quizzes.services.history import record_created, track_quiz_change
 from quizzes.services.operations import (
     QuizOperationError,
+    folder_quizzes_queryset,
     get_current_session_question,
     get_editable_question,
     get_editable_quiz,
     get_or_choose_session_question,
+    get_readable_folder,
     get_readable_quiz,
     get_readable_session,
+    move_quiz_to_folder,
+    owned_folders_queryset,
     owned_quizzes_queryset,
     record_quiz_answer,
     reset_readable_session,
     searchable_quizzes_queryset,
 )
 from quizzes.services.question_validation import validate_question, validate_unique_ids
+from quizzes.services.stats import get_quiz_stats
 from testownik_core.mcp_auth import require_scope as _require_scope
 from testownik_core.mcp_tools import AnnotatedMCPToolset, tool_annotations
 
@@ -613,3 +622,147 @@ class StudyTools(AnnotatedMCPToolset):
             "wrong_count": result.session.wrong_count,
             "next_question_id": str(result.session.current_question_id) if result.session.current_question_id else None,
         }
+
+    @tool_annotations(title="Get quiz progress", read_only=True, destructive=False, idempotent=True)
+    def get_quiz_progress(self, quiz_id: str) -> dict:
+        """Get the current user's study progress and session history for a quiz.
+
+        Does not create or reset a study session.
+        Returns quiz_id, quiz_title, total_questions, has_active_session, active_session or null if none,
+        summary counts (correct_count, wrong_count, study_time_seconds), and up to 20 recent sessions.
+        Users with no study history receive zeroed counts and empty session lists.
+        """
+        _require_scope(self.request, "study:read")
+        try:
+            quiz = get_readable_quiz(self.request.user, quiz_id)
+        except QuizOperationError as exc:
+            return _operation_error(exc)
+
+        sessions_qs = (
+            QuizSession.objects.filter(quiz=quiz, user=self.request.user)
+            .prefetch_related("answers")
+            .order_by("-started_at")
+        )
+        active_session = sessions_qs.filter(is_active=True).first()
+        recent_sessions = list(sessions_qs[:25])
+        return {
+            "quiz_id": str(quiz.id),
+            "quiz_title": quiz.title,
+            "total_questions": quiz.questions.count(),
+            "has_active_session": active_session is not None,
+            "active_session": dict(QuizSessionSerializer(active_session).data) if active_session else None,
+            "correct_count": active_session.correct_count if active_session else 0,
+            "wrong_count": active_session.wrong_count if active_session else 0,
+            "study_time_seconds": int(active_session.study_time.total_seconds()) if active_session else 0,
+            "sessions": [dict(s) for s in QuizSessionSerializer(recent_sessions, many=True).data],
+        }
+
+    @tool_annotations(title="Get quiz statistics", read_only=True, destructive=False, idempotent=True)
+    def get_quiz_statistics(self, quiz_id: str, scope="me", include_per_question: bool = False) -> dict:
+        """Get aggregated statistics for a readable quiz.
+
+        scope defaults to "me" (current user's sessions only). Passing "all"
+        aggregates across all users and is restricted to quiz editors.
+        Set include_per_question=True to include per-question breakdown.
+        Users with no study history receive zeroed counts without creating a session.
+        """
+        _require_scope(self.request, "study:read")
+        try:
+            quiz = get_readable_quiz(self.request.user, quiz_id)
+        except QuizOperationError as exc:
+            return _operation_error(exc)
+
+        if scope not in ("me", "all"):
+            return {"error": "Invalid scope. Allowed values are: me, all"}
+        if type(include_per_question) is not bool:
+            return {"error": "include_per_question must be a boolean"}
+
+        if scope == "all":
+            if not quiz.can_edit(self.request.user):
+                return {"error": "You do not have permission to view global statistics for this quiz."}
+            stats_user = None
+        else:
+            stats_user = self.request.user
+
+        stats_data = get_quiz_stats(quiz, stats_user, include_per_question=include_per_question)
+        return dict(QuizStatsSerializer(instance=stats_data).data)
+
+
+class FolderTools(AnnotatedMCPToolset):
+    _MAX_PAGINATION_LIMIT = 100
+
+    def _validate_pagination(self, limit, offset) -> dict | None:
+        if type(limit) is not int or limit < 1 or limit > self._MAX_PAGINATION_LIMIT:
+            return {"error": f"limit must be an integer between 1 and {self._MAX_PAGINATION_LIMIT}"}
+        if type(offset) is not int or offset < 0:
+            return {"error": "offset must be a non-negative integer"}
+        return None
+
+    @tool_annotations(title="List user folders", read_only=True, destructive=False, idempotent=True)
+    def list_folders(self, limit: int = 50, offset: int = 0) -> dict:
+        """List folders owned by the current user with hierarchy metadata
+        Returns paginated folders, total, limit and offset
+        Returns an empty list if the user has no folders
+        """
+        _require_scope(self.request, "quizzes:read")
+
+        if (error := self._validate_pagination(limit, offset)) is not None:
+            return error
+
+        qs = owned_folders_queryset(self.request.user)
+        total_folder_count = qs.count()
+        qs = qs[offset : offset + limit]
+        serializer = FolderSerializer(instance=qs, many=True, context=_serializer_context(self.request))
+        folders = [dict(item) for item in serializer.data]
+
+        return {
+            "folders": folders,
+            "total": total_folder_count,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @tool_annotations(title="Get folder quizzes", read_only=True, destructive=False, idempotent=True)
+    def get_folder_quizzes(self, folder_id: str, limit: int = 50, offset: int = 0) -> dict:
+        """List quizzes inside a folder accessible to the current user
+        Returns folder_id, paginated quizzes, total, limit and offset
+        Returns an empty list when the folder has no quizzes, or an
+        error if the folder does not exist or access is denied.
+        """
+        _require_scope(self.request, "quizzes:read")
+
+        if (error := self._validate_pagination(limit, offset)) is not None:
+            return error
+
+        try:
+            folder = get_readable_folder(self.request.user, folder_id)
+        except QuizOperationError as exc:
+            return _operation_error(exc)
+
+        qs = folder_quizzes_queryset(folder)
+        total_quiz_count = qs.count()
+        qs = qs[offset : offset + limit]
+        quizzes = [_quiz_meta_data(quiz, self.request) for quiz in qs]
+
+        return {
+            "folder_id": str(folder.id),
+            "quizzes": quizzes,
+            "total": total_quiz_count,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @tool_annotations(title="Add quiz to folder", read_only=False, destructive=False, idempotent=True)
+    def add_quiz_to_folder(self, quiz_id: str, folder_id: str) -> dict:
+        """Move an owned quiz into a target folder you own.
+        Moves the quiz instead of copying or creating a duplicate library entry.
+        Repeating the call with the same quiz_id and folder_id is idempotent.
+        Returns quiz_id, folder_id, and status, or an error if not found or denied.
+        """
+        _require_scope(self.request, "quizzes:write")
+        try:
+            quiz, destination_folder = move_quiz_to_folder(self.request.user, quiz_id, folder_id)
+        except QuizOperationError as exc:
+            return _operation_error(exc)
+
+        return {"quiz_id": str(quiz.id), "folder_id": str(destination_folder.id), "status": "moved"}
