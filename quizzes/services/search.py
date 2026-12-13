@@ -9,6 +9,10 @@ _SPECIAL_LETTERS = str.maketrans(
 )
 
 
+def search_tokens(text: str | None) -> list[str]:
+    return normalize_search_text(text).split()
+
+
 def normalize_search_text(text: str | None) -> str:
     if not text:
         return ""

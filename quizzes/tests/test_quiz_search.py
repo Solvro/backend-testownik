@@ -31,7 +31,7 @@ class QuizSearchTests(APITestCase):
         )
 
     def search(self, query):
-        """Wywołuje GET /search-quizzes/ jako self.searcher i zwraca odpowiedź."""
+        """Call GET /search-quizzes/ as self.searcher and return the response."""
         self.client.force_authenticate(user=self.searcher)
         return self.client.get(reverse("search-quizzes"), {"query": query})
 
@@ -76,3 +76,22 @@ class QuizSearchTests(APITestCase):
         stale.save(update_fields=["title"])
         self.public_quiz.refresh_from_db()
         self.assertEqual(self.public_quiz.search_description, "nowy opis")
+
+    def test_words_in_different_order_and_separators(self):
+        Quiz.objects.create(
+            title="2024 - Bazy_danych",
+            creator=self.author,
+            folder=self.author.root_folder,
+            visibility=3,
+        )
+        response = self.search("bazy 2024")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("2024 - Bazy_danych", self.public_titles(response))
+
+    def test_all_words_must_match(self):
+        response = self.search("zarzadzanie kuchnia")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotIn("Zarządzanie projektami", self.public_titles(response))
+
+    def test_mcp_words_in_different_order(self):
+        self.assertTrue(searchable_quizzes_queryset(self.searcher, "projektami zarzadzanie").exists())
