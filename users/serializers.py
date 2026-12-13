@@ -111,7 +111,6 @@ class CurrentUserDefault:
 
 class AccountLevelDetailsSerializer(serializers.Serializer):
     effective_level = serializers.ChoiceField(choices=AccountLevel.choices)
-    permanent_level = serializers.ChoiceField(choices=AccountLevel.choices)
     expires_at = serializers.DateTimeField(allow_null=True)
     next_level = serializers.ChoiceField(choices=AccountLevel.choices, allow_null=True)
 
@@ -154,7 +153,6 @@ class UserSerializer(serializers.ModelSerializer):
         return AccountLevelDetailsSerializer(
             {
                 "effective_level": state.effective_level,
-                "permanent_level": state.permanent_level,
                 "expires_at": state.expires_at,
                 "next_level": state.next_level,
             }

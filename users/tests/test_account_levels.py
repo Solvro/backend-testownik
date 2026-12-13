@@ -160,7 +160,6 @@ class AccountLevelStateTests(TestCase):
         state = get_account_level_state(self.user, at=self.now)
 
         self.assertEqual(state.effective_level, AccountLevel.GOLD)
-        self.assertEqual(state.permanent_level, AccountLevel.GOLD)
         self.assertIsNone(state.expires_at)
         self.assertIsNone(state.next_level)
 
@@ -175,7 +174,6 @@ class AccountLevelStateTests(TestCase):
         state = get_account_level_state(self.user, at=grant.starts_at)
 
         self.assertEqual(state.effective_level, AccountLevel.SILVER)
-        self.assertEqual(state.permanent_level, AccountLevel.SILVER)
         self.assertIsNone(state.expires_at)
 
     def test_naive_state_time_is_rejected(self):

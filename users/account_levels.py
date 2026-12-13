@@ -38,7 +38,6 @@ def clear_account_level_cache(user: User) -> None:
 @dataclass(frozen=True)
 class AccountLevelState:
     effective_level: AccountLevel
-    permanent_level: AccountLevel
     expires_at: datetime | None
     next_level: AccountLevel | None
 
@@ -78,7 +77,7 @@ def get_account_level_state(user: User, *, at: datetime | None = None) -> Accoun
         raise ValidationError({"at": "at must include a timezone."})
 
     if user._state.adding:
-        return AccountLevelState(AccountLevel.BASIC, AccountLevel.BASIC, None, None)
+        return AccountLevelState(AccountLevel.BASIC, None, None)
 
     if use_cache:
         cached_entry = getattr(user, "_account_level_state_cache", None)
@@ -93,14 +92,13 @@ def get_account_level_state(user: User, *, at: datetime | None = None) -> Accoun
         )
     )
     effective_level = _highest_level_at(grants, at)
-    permanent_level = _highest_level_at([grant for grant in grants if grant.expires_at is None], at)
     expiry_times = {grant.expires_at for grant in grants if grant.expires_at is not None}
 
-    state = AccountLevelState(effective_level, permanent_level, None, None)
+    state = AccountLevelState(effective_level, None, None)
     for expires_at in sorted(expiry_times):
         next_level = _highest_level_at(grants, expires_at)
         if LEVEL_ORDER[next_level] < LEVEL_ORDER[effective_level]:
-            state = AccountLevelState(effective_level, permanent_level, expires_at, next_level)
+            state = AccountLevelState(effective_level, expires_at, next_level)
             break
 
     if use_cache:
