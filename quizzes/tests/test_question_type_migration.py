@@ -21,6 +21,10 @@ class QuestionTypeMigrationTestCase(TransactionTestCase):
         executor.migrate(target)
         return executor.loader.project_state(target).apps
 
+    def restore_latest(self):
+        # Later migrations may add columns that the live models need.
+        self.migrate(MigrationExecutor(connection).loader.graph.leaf_nodes("quizzes"))
+
     def old_snapshot(self, quiz):
         # The pre-enum build_snapshot field list deliberately excludes tf_answer.
         fields = (
@@ -171,7 +175,7 @@ class QuestionTypeMigrationTestCase(TransactionTestCase):
             self.assertEqual(new.get_model("quizzes", "Question").objects.count(), 11)
             self.assertEqual(new.get_model("quizzes", "Answer").objects.count(), 16)
         finally:
-            self.migrate(self.current)
+            self.restore_latest()
 
     def test_interrupted_snapshot_conversion_resumes_in_both_directions(self):
         user = User.objects.create(email="resume@example.com", student_number="resume")
@@ -227,4 +231,4 @@ class QuestionTypeMigrationTestCase(TransactionTestCase):
                         self.assertEqual(questions[str(tf.pk)]["question_type"], 2)
                         self.assertFalse(questions[str(tf.pk)]["tf_answer"])
         finally:
-            self.migrate(self.current)
+            self.restore_latest()
