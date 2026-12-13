@@ -318,8 +318,13 @@ class BannedUserTestCase(APITestCase):
         response = self.client.post(url, data, format="json")
 
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
-        self.assertIn("user_banned", str(response.data))
-        self.assertIn("Violated terms of service", str(response.data))
+        self.assertEqual(
+            response.data,
+            {
+                "type": "client_error",
+                "errors": [{"code": "user_banned", "detail": self.banned_user.ban_reason, "attr": None}],
+            },
+        )
 
     def test_token_refresh_banned_user_returns_401(self):
         """Test that refreshing token for a banned user returns 401 with ban info."""
@@ -329,7 +334,42 @@ class BannedUserTestCase(APITestCase):
         response = self.client.post(url, {"refresh": str(refresh)}, format="json")
 
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
-        self.assertIn("user_banned", str(response.data))
+        self.assertEqual(
+            response.data,
+            {
+                "type": "client_error",
+                "errors": [{"code": "user_banned", "detail": self.banned_user.ban_reason, "attr": None}],
+            },
+        )
+
+    def test_malformed_login_token(self):
+        response = self.client.post(reverse("login_link"), {"token": "malformed"}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["errors"][0]["attr"], "token")
+
+    def test_wrong_password_does_not_disclose_a_ban(self):
+        def login(user):
+            return self.client.post(
+                reverse("token_obtain_pair"), {"email": user.email, "password": "wrong"}, format="json"
+            )
+
+        denied = login(self.banned_user)
+        self.assertEqual(denied.status_code, 401)
+        self.assertEqual(denied.data, login(self.user).data)
+        self.assertEqual(denied.data["errors"][0]["code"], "no_active_account")
+
+    def test_invalid_tokens_are_single_auth_errors(self):
+        for response in (
+            self.client.post(reverse("token_refresh"), {"refresh": "invalid"}, format="json"),
+            self.client.get(reverse("api_current_user"), HTTP_AUTHORIZATION="Bearer invalid"),
+        ):
+            self.assertEqual(response.status_code, 401)
+            self.assertIn("WWW-Authenticate", response)
+            self.assertEqual(response.data["type"], "client_error")
+            (error,) = response.data["errors"]
+            self.assertEqual(error["code"], "token_not_valid")
+            self.assertTrue(error["detail"])
+            self.assertIsNone(error["attr"])
 
     def test_banned_user_cannot_access_protected_endpoints(self):
         """Test that banned users get 401 when accessing protected endpoints.

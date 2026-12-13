@@ -24,6 +24,26 @@ class SchemaTagTests(SimpleTestCase):
     def test_well_known_keeps_its_own_group(self):
         self.assertEqual(self._tags("/.well-known/oauth-authorization-server", "get"), [".well-known"])
 
+    def test_documented_error_responses_have_bodies(self):
+        for path, operations in self.schema["paths"].items():
+            for method, operation in operations.items():
+                for code, response in operation["responses"].items():
+                    if code.startswith(("4", "5")):
+                        self.assertIn("content", response, (path, method, code))
+
+    def test_custom_error_codes_and_quota_decisions(self):
+        schemas = self.schema["components"]["schemas"]
+        self.assertTrue({"user_banned", "token_not_valid"} <= set(schemas["AuthErrorCodeEnum"]["enum"]))
+        self.assertTrue(
+            {"guest_not_allowed", "account_disabled", "ai_disabled", "user_banned"}
+            <= set(schemas["AccessErrorCodeEnum"]["enum"])
+        )
+        responses = self.schema["paths"]["/api/ai/usage/check/"]["post"]["responses"]
+        for code in ("409", "429"):
+            self.assertEqual(
+                responses[code]["content"]["application/json"]["schema"]["$ref"], "#/components/schemas/QuotaDecision"
+            )
+
     def test_explicit_view_tags_still_win(self):
         self.assertEqual(self._tags("/api/login/", "get"), ["Authentication"])
         self.assertEqual(self._tags("/api/upload/", "post"), ["uploads"])

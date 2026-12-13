@@ -1,6 +1,11 @@
 SPECTACULAR_SETTINGS = {
     "TITLE": "Testownik API",
-    "DESCRIPTION": "API documentation for Testownik application",
+    "DESCRIPTION": (
+        "REST errors contain a type and an errors array. Each error has a machine-readable code, "
+        "a detail message and a nullable attr (dotted field path for validation errors). "
+        "For user_banned, detail contains the ban reason. AI quota decisions (409/429), "
+        "OAuth protocol responses and MCP tool results retain their own formats."
+    ),
     "VERSION": "1.0.0",
     # Tags come from the first path segment after this prefix. Without it the prefix is guessed
     # from all paths, `/.well-known/` makes that `/`, and every endpoint lands under `api`.

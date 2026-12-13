@@ -1,4 +1,5 @@
 from constance import config as constance_config
+from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.exceptions import NotFound
@@ -20,6 +21,7 @@ def _no_activity_payload(term, *, is_global: bool = False) -> dict:
 
 
 @extend_schema(
+    responses=OpenApiTypes.OBJECT,
     summary="Get Testownik Wrapped",
     description="Returns the current user's latest Wrapped report. Gated by the "
     "WRAPPED_ENABLED constance flag; returns the empty state when the user has no "
@@ -44,6 +46,7 @@ def get_wrapped(request: Request) -> Response:
 
 
 @extend_schema(
+    responses=OpenApiTypes.OBJECT,
     summary="Get global Testownik Wrapped",
     description="Platform-wide Wrapped for the latest term, for staff only: it can quote private quizzes.",
 )

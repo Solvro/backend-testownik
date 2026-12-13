@@ -4,6 +4,8 @@ from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
 from django.http import Http404, QueryDict
 from django.urls import reverse
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiResponse, extend_schema
 from oauth2_provider.exceptions import OAuthToolkitError
 from oauth2_provider.models import (
     AccessToken,
@@ -172,6 +174,13 @@ class AuthorizationRequestAPIView(OAuthLibMixin, APIView):
 
         return scopes, credentials, None
 
+    @extend_schema(
+        responses={
+            200: OpenApiTypes.OBJECT,
+            400: OpenApiResponse(description="Invalid authorization parameters"),
+            403: OpenApiResponse(description=GUEST_NOT_ALLOWED_MESSAGE),
+        }
+    )
     def get(self, request):
         guest_response = self._guest_response(request)
         if guest_response is not None:
@@ -197,6 +206,14 @@ class AuthorizationRequestAPIView(OAuthLibMixin, APIView):
             }
         )
 
+    @extend_schema(
+        request=AuthorizationDecisionSerializer,
+        responses={
+            200: {"type": "object", "properties": {"redirect_url": {"type": "string"}}},
+            400: OpenApiResponse(description="Invalid authorization decision"),
+            403: OpenApiResponse(description=GUEST_NOT_ALLOWED_MESSAGE),
+        },
+    )
     def post(self, request):
         guest_response = self._guest_response(request)
         if guest_response is not None:
@@ -265,6 +282,7 @@ class AuthorizationServerMetadataView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
 
+    @extend_schema(responses=OpenApiTypes.OBJECT)
     def get(self, request):
         issuer = settings.OAUTH_ISSUER_URL.rstrip("/")
         return Response(
@@ -294,6 +312,7 @@ class ProtectedResourceMetadataView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
 
+    @extend_schema(responses=OpenApiTypes.OBJECT)
     def get(self, request):
         issuer = settings.OAUTH_ISSUER_URL.rstrip("/")
         return Response(
@@ -313,6 +332,8 @@ class AuthorizedAppsViewSet(mixins.ListModelMixin, mixins.DestroyModelMixin, vie
     lookup_url_kwarg = "client_id"
 
     def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return AccessToken.objects.none()
         tokens = AccessToken.objects.filter(user=self.request.user).select_related("application").order_by("-created")
         seen = set()
         apps = []

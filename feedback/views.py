@@ -37,6 +37,7 @@ class FeedbackAddView(GenericAPIView):
                 description="Feedback submitted successfully",
             ),
             400: OpenApiResponse(description="Missing required fields or invalid input"),
+            403: OpenApiResponse(description="Rate limit exceeded"),
             500: OpenApiResponse(description="Internal server error or webhook failure"),
         },
     )

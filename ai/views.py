@@ -268,6 +268,7 @@ class AdminModelViewSet(viewsets.ModelViewSet):
     http_method_names = ("get", "post", "put", "patch", "delete", "head", "options")
     lookup_value_regex = r"[^/]+"
 
+    @extend_schema(request=AIModelSerializer(many=True), responses=AIModelSerializer(many=True))
     @action(detail=False, methods=("put",), url_path="bulk")
     def bulk(self, request):
         serializer = self.get_serializer(data=request.data, many=True)

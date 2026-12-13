@@ -2,6 +2,7 @@ from unittest.mock import patch
 
 from constance.test import override_config
 from django.contrib.auth import get_user_model
+from django.test import override_settings
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.test import APITestCase
 
@@ -97,5 +98,49 @@ class StandardizedErrorsTests(APITestCase):
 
         response = self.client.get("/api/wrapped/global/")
 
+        self.assertEqual(response.status_code, 404)
+        self.assert_standardized_error(response, "client_error", "not_found")
+
+    @override_settings(DEBUG=False)
+    def test_unmatched_api_route(self):
+        response = self.client.get("/api/nonexistent/")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            response.json(),
+            {"type": "client_error", "errors": [{"code": "not_found", "detail": "Not found.", "attr": None}]},
+        )
+        self.assertTrue(self.client.get("/nonexistent/")["Content-Type"].startswith("text/html"))
+
+    @override_config(MAINTENANCE_MODE=True)
+    def test_maintenance(self):
+        response = self.client.get("/api/status/")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["type"], "server_error")
+        self.assertEqual(response.json()["errors"][0]["code"], "maintenance")
+
+    def test_invalid_transfer_target_does_not_delete_the_user(self):
+        user = get_user_model().objects.create_user(email="transfer@example.com")
+        self.client.force_authenticate(user)
+        for payload_format, value in (
+            ("json", "malformed"),
+            ("json", ""),
+            ("json", None),
+            ("json", str(user.pk)),
+            ("multipart", ""),
+        ):
+            with self.subTest(payload_format=payload_format, value=value):
+                response = self.client.post(
+                    "/api/user/delete-account/", {"transfer_to_user_id": value}, format=payload_format
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data["errors"][0]["attr"], "transfer_to_user_id")
+                self.assertTrue(get_user_model().objects.filter(pk=user.pk).exists())
+
+    def test_reporting_a_missing_quiz(self):
+        self.client.force_authenticate(get_user_model().objects.create_user(email="report@example.com"))
+        missing = "00000000-0000-0000-0000-000000000000"
+        response = self.client.post(
+            "/api/report-question-issue/", {"quiz_id": missing, "question_id": missing, "issue": "typo"}, format="json"
+        )
         self.assertEqual(response.status_code, 404)
         self.assert_standardized_error(response, "client_error", "not_found")

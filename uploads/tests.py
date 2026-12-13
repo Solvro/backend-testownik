@@ -185,7 +185,8 @@ class UploadFlowTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(response.data["type"], "validation_error")
         self.assertIn("errors", response.data)
-        self.assertIn("invalid image file", response.data["errors"][0]["detail"].lower())
+        self.assertEqual(response.data["errors"][0]["code"], "file_too_large")
+        self.assertEqual(response.data["errors"][0]["attr"], "image")
 
     def test_upload_unsupported_format(self):
         """Test that unsupported file formats are rejected."""
@@ -195,7 +196,8 @@ class UploadFlowTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(response.data["type"], "validation_error")
         self.assertIn("errors", response.data)
-        self.assertIn("invalid image file", response.data["errors"][0]["detail"].lower())
+        self.assertEqual(response.data["errors"][0]["code"], "unsupported_format")
+        self.assertEqual(response.data["errors"][0]["attr"], "image")
 
     def test_upload_corrupted_image(self):
         """Test that corrupted image files are rejected."""

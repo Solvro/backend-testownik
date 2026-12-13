@@ -3,6 +3,7 @@ import os
 
 import dotenv
 from adrf.decorators import api_view as async_api_view
+from drf_spectacular.utils import OpenApiResponse, extend_schema
 from rest_framework.exceptions import APIException, NotFound, ValidationError
 from rest_framework.response import Response
 from usos_api import USOSClient
@@ -20,6 +21,18 @@ CONSUMER_KEY = os.getenv("USOS_CONSUMER_KEY")
 CONSUMER_SECRET = os.getenv("USOS_CONSUMER_SECRET")
 
 
+@extend_schema(
+    responses={
+        200: {
+            "type": "object",
+            "properties": {
+                "terms": {"type": "array", "items": {"type": "object"}},
+                "courses": {"type": "array", "items": {"type": "object"}},
+            },
+        },
+        400: OpenApiResponse(description="No linked USOS account"),
+    }
+)
 @async_api_view(["GET"])
 async def get_grades(request):
     selected_term_id = request.GET.get("term_id")

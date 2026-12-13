@@ -127,6 +127,11 @@ logger = logging.getLogger(__name__)
 ALLOWED_STATS_SCOPES = {"me", "all"}
 
 
+def quiz_api_exception(exc: QuizOperationError) -> APIException:
+    exception_class = {400: ValidationError, 403: PermissionDenied, 404: NotFound}.get(exc.status_code, APIException)
+    return exception_class(exc.message)
+
+
 def resolve_default_authentication_classes():
     configured_classes = settings.REST_FRAMEWORK.get("DEFAULT_AUTHENTICATION_CLASSES", [])
     return [
@@ -195,9 +200,7 @@ class RandomQuestionView(APIView):
         try:
             random_question = get_random_recent_question(request.user)
         except QuizOperationError as exc:
-            drf_exception = APIException(detail=exc.message)
-            drf_exception.status_code = exc.status_code
-            raise drf_exception
+            raise quiz_api_exception(exc) from exc
 
         return Response(
             {
@@ -906,9 +909,7 @@ class QuizViewSet(viewsets.ModelViewSet):
                 next_question_id=next_question_id,
             )
         except QuizOperationError as exc:
-            drf_exception = APIException(detail=exc.message)
-            drf_exception.status_code = exc.status_code
-            raise drf_exception
+            raise quiz_api_exception(exc) from exc
 
         return Response(AnswerRecordSerializer(result.record).data, status=201)
 
@@ -1157,17 +1158,12 @@ class ReportQuestionIssueView(APIView):
         if not data.get("quiz_id") or not data.get("question_id") or not data.get("issue"):
             raise ValidationError("Missing data")
 
-        quiz = Quiz.objects.get(id=data.get("quiz_id"))
-        if not quiz:
-            raise NotFound("Quiz not found")
+        quiz = generics.get_object_or_404(Quiz, id=data["quiz_id"])
 
         if request.user == quiz.creator:
             raise ValidationError("You cannot report issues with your own questions")
 
-        try:
-            question = Question.objects.get(id=data.get("question_id"), quiz=quiz)
-        except Question.DoesNotExist:
-            raise NotFound("Question not found")
+        question = generics.get_object_or_404(Question, id=data["question_id"], quiz=quiz)
 
         subject = "Zgłoszenie błędu w pytaniu"
         query_params = urllib.parse.urlencode({"scroll_to": f"question-{question.id}"})

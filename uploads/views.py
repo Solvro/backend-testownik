@@ -11,7 +11,7 @@ from rest_framework.views import APIView
 
 from .models import UploadedImage
 from .serializers import UploadedImageSerializer
-from .utils import process_uploaded_image
+from .utils import MAX_FILE_SIZE, process_uploaded_image
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +72,16 @@ class ImageUploadView(APIView):
                 image_file.name,
                 str(e),
             )
-            raise DRFValidationError("Invalid image file. Please check format, size, and dimensions.")
+            # Only expose known validation messages. Decoder exceptions can contain private details.
+            if e.code == "file_too_large":
+                raise DRFValidationError(
+                    {"image": f"File too large. Maximum size is {MAX_FILE_SIZE // (1024 * 1024)}MB."}, code=e.code
+                ) from e
+            if e.code == "unsupported_format":
+                raise DRFValidationError(
+                    {"image": "Unsupported image format. Allowed: JPEG, PNG, GIF, WEBP, AVIF."}, code=e.code
+                ) from e
+            raise DRFValidationError({"image": "Invalid image file. Please check format, size, and dimensions."}) from e
 
         except Exception:
             logger.exception(

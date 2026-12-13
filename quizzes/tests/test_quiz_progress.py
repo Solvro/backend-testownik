@@ -222,7 +222,7 @@ class RecordAnswerTestCase(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_record_answer_invalid_question_uuid(self):
-        """Test that invalid question_id UUID format returns 404."""
+        """Test that invalid question_id UUID format returns 400."""
         url = reverse("quiz-record-answer", kwargs={"pk": self.quiz.id})
         data = {
             "question_id": "not-a-valid-uuid",
@@ -231,7 +231,7 @@ class RecordAnswerTestCase(APITestCase):
         response = self.client.post(url, data, format="json")
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        # self.assertEqual(response.data["error"], "Question not found in this quiz")
+        self.assertEqual(response.data["errors"][0]["attr"], "question_id")
 
     def test_record_answer_question_not_in_quiz(self):
         """Test that question from another quiz returns 404."""
@@ -257,7 +257,7 @@ class RecordAnswerTestCase(APITestCase):
         response = self.client.post(url, data, format="json")
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertEqual(response.data["type"], "client_error")
+        self.assertEqual(response.data["type"], "validation_error")
         self.assertIn("do not belong to this question", response.data["errors"][0]["detail"])
 
     def test_record_answer_invalid_study_time(self):
@@ -271,7 +271,7 @@ class RecordAnswerTestCase(APITestCase):
         response = self.client.post(url, data, format="json")
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertEqual(response.data["type"], "client_error")
+        self.assertEqual(response.data["type"], "validation_error")
         self.assertEqual(response.data["errors"][0]["detail"], "study_time must be a numeric value")
 
     def test_record_answer_invalid_next_question_uuid(self):
@@ -285,7 +285,7 @@ class RecordAnswerTestCase(APITestCase):
         response = self.client.post(url, data, format="json")
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertEqual(response.data["type"], "client_error")
+        self.assertEqual(response.data["type"], "validation_error")
         self.assertEqual(response.data["errors"][0]["detail"], "next_question must be a valid question in this quiz")
 
     def test_record_answer_next_question_not_in_quiz(self):

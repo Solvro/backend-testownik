@@ -7,8 +7,8 @@ from asgiref.sync import sync_to_async
 from django.contrib import messages
 from django.contrib.auth import alogin as async_auth_login
 from django.contrib.auth import login as auth_login
-from django.http import HttpResponseBadRequest, HttpResponseForbidden
 from django.shortcuts import redirect, resolve_url
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
 from users.auth_cookies import set_jwt_cookies
@@ -41,12 +41,10 @@ def parse_oauth_login_params(request) -> OAuthLoginParams:
 
 
 def validate_login_params(params: OAuthLoginParams):
-    """Validate OAuth login params. Returns an HttpResponse on error, or None if OK."""
     if params.raw_redirect_url and not params.redirect_url:
-        return HttpResponseBadRequest("Invalid redirect URL")
+        raise ValidationError("Invalid redirect URL")
     if params.jwt and not params.redirect_url:
-        return HttpResponseForbidden("Redirect URL must be provided when using JWT")
-    return None
+        raise PermissionDenied("Redirect URL must be provided when using JWT")
 
 
 def build_callback_params(params: OAuthLoginParams) -> dict:

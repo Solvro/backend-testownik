@@ -8,7 +8,7 @@ from rest_framework.views import APIView
 
 from users.auth_cookies import set_jwt_cookies
 from users.models import EmailLoginToken, User
-from users.serializers import UserTokenObtainPairSerializer
+from users.serializers import LoginLinkSerializer, UserTokenObtainPairSerializer
 from users.services import migrate_guest_to_user
 from users.utils import send_login_email_to_user
 
@@ -16,7 +16,7 @@ from users.utils import send_login_email_to_user
 def _raise_banned_user_error(user):
     reason = user.ban_reason or "No reason provided"
     raise PermissionDenied(
-        detail=f"Your account has been banned. Reason: {reason}",
+        detail=reason,
         code="user_banned",
     )
 
@@ -221,16 +221,7 @@ class LoginLinkView(APIView):
     @extend_schema(
         summary="Verify login link token",
         description="Verify a token from a login email link and return JWT tokens upon success.",
-        request={
-            "application/json": {
-                "type": "object",
-                "properties": {
-                    "token": {"type": "string"},
-                    "guest_id": {"type": "string"},
-                },
-                "required": ["token"],
-            }
-        },
+        request=LoginLinkSerializer,
         responses={
             200: {
                 "type": "object",
@@ -238,12 +229,12 @@ class LoginLinkView(APIView):
                     "message": {"type": "string"},
                 },
             },
-            400: OpenApiResponse(description=("`Token not provided` | `Invalid or expired login link`")),
+            400: OpenApiResponse(description=("Missing, malformed or expired login token")),
             403: OpenApiResponse(description="The account is banned."),
             404: OpenApiResponse(description="Not found."),
         },
         examples=[
-            OpenApiExample("Valid token request", value={"token": "sometokenvalue123"}),
+            OpenApiExample("Valid token request", value={"token": "123e4567-e89b-12d3-a456-426614174000"}),
             OpenApiExample(
                 "Success response",
                 response_only=True,
@@ -254,7 +245,7 @@ class LoginLinkView(APIView):
                 response_only=True,
                 value={
                     "type": "validation_error",
-                    "errors": [{"code": "invalid", "detail": "Token not provided", "attr": None}],
+                    "errors": [{"code": "required", "detail": "This field is required.", "attr": "token"}],
                 },
                 status_codes=["400"],
             ),
@@ -277,10 +268,10 @@ class LoginLinkView(APIView):
         tags=["Authentication"],
     )
     def post(self, request):
-        token = request.data.get("token")
-        guest_id = request.data.get("guest_id", "")
-        if not token:
-            raise ValidationError("Token not provided")
+        serializer = LoginLinkSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        token = serializer.validated_data["token"]
+        guest_id = serializer.validated_data.get("guest_id", "")
 
         email_login_token = EmailLoginToken.objects.filter(token=token).first()
 

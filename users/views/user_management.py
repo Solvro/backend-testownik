@@ -2,6 +2,7 @@ import logging
 
 from django.db import transaction
 from django.db.models import Q
+from django.http import QueryDict
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiExample, OpenApiResponse, extend_schema
 from rest_framework import mixins, permissions, viewsets
@@ -19,6 +20,7 @@ from users.account_levels import annotate_effective_account_level, get_effective
 from users.auth_cookies import set_jwt_cookies
 from users.models import AccountLevel, AccountType, StudyGroup, User, UserSettings
 from users.serializers import (
+    DeleteAccountSerializer,
     PublicUserSerializer,
     StudyGroupSerializer,
     UserSerializer,
@@ -183,7 +185,7 @@ class UserPhotoView(APIView):
                 "required": ["photo"],
             }
         },
-        responses={200: UserSerializer},
+        responses={200: UserSerializer, 403: OpenApiResponse(description="Profile photo changes are not allowed")},
     )
     def post(self, request):
         self._require_gold(request.user)
@@ -219,7 +221,7 @@ class UserPhotoView(APIView):
     @extend_schema(
         summary="Delete custom profile photo",
         description="Removes the custom profile photo, reverting to the USOS/DiceBear photo.",
-        responses={200: UserSerializer},
+        responses={200: UserSerializer, 403: OpenApiResponse(description="Profile photo changes are not allowed")},
     )
     def delete(self, request):
         if request.user.account_type == AccountType.GUEST:
@@ -358,14 +360,7 @@ class DeleteAccountView(APIView):
     @extend_schema(
         summary="Delete user account",
         description="Deletes the user account. Optionally transfer quizzes to another user.",
-        request={
-            "application/json": {
-                "type": "object",
-                "properties": {
-                    "transfer_to_user_id": {"type": "string", "format": "uuid"},
-                },
-            }
-        },
+        request=DeleteAccountSerializer,
         responses={
             200: OpenApiTypes.OBJECT,
             404: OpenApiResponse(description="Transfer target user not found"),
@@ -384,10 +379,17 @@ class DeleteAccountView(APIView):
         ],
     )
     def post(self, request):
-        transfer_to_user_id = request.data.get("transfer_to_user_id")
+        # Optional HTML fields normally treat an empty string as omitted. Here omission
+        # means deleting without a transfer, so a blank target must fail validation.
+        data = request.data.dict() if isinstance(request.data, QueryDict) else request.data
+        serializer = DeleteAccountSerializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        transfer_to_user_id = serializer.validated_data.get("transfer_to_user_id")
         transfer_to_user = None
 
         if transfer_to_user_id:
+            if transfer_to_user_id == request.user.pk:
+                raise ValidationError({"transfer_to_user_id": "Choose a different user to receive the quizzes."})
             try:
                 transfer_to_user = User.objects.get(id=transfer_to_user_id)
             except User.DoesNotExist:
