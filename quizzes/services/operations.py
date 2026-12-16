@@ -58,18 +58,22 @@ def owned_quizzes_queryset(user):
     )
 
 
-def _title_contains_all_q(tokens, prefix=""):
+def _contains_all_q(tokens, field, prefix=""):
     condition = Q()
     for token in tokens:
-        condition &= Q(**{f"{prefix}search_title__contains": token})
+        condition &= Q(**{f"{prefix}{field}__contains": token})
     return condition
+
+
+def _search_q(tokens, prefix=""):
+    return _contains_all_q(tokens, "search_title", prefix) | _contains_all_q(tokens, "search_description", prefix)
 
 
 def searchable_quizzes_queryset(user, query: str):
     tokens = search_tokens(query)
     if not tokens:
         return Quiz.objects.none()
-    base = Quiz.objects.filter(_title_contains_all_q(tokens)).exclude(folder__folder_type=FolderType.TRASH)
+    base = Quiz.objects.filter(_search_q(tokens)).exclude(folder__folder_type=FolderType.TRASH)
     return (
         base.filter(
             Q(folder__owner=user)
@@ -104,8 +108,8 @@ def grouped_search_quizzes(user, query: str, *, include_public: bool):
 
     active_quiz_filter = ~Q(folder__folder_type=FolderType.TRASH)
     active_shared_quiz_filter = ~Q(quiz__folder__folder_type=FolderType.TRASH)
-    title_filter = _title_contains_all_q(tokens)
-    shared_title_filter = _title_contains_all_q(tokens, prefix="quiz__")
+    title_filter = _search_q(tokens)
+    shared_title_filter = _search_q(tokens, prefix="quiz__")
     user_quizzes = Quiz.objects.filter(active_quiz_filter, title_filter, creator=user).select_related("creator")
     shared_quizzes = SharedQuiz.objects.filter(
         active_shared_quiz_filter,

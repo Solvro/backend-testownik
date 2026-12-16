@@ -106,3 +106,25 @@ class QuizSearchTests(APITestCase):
         normal = searchable_quizzes_queryset(self.searcher, "zarzadzanie projektami")
         messy = searchable_quizzes_queryset(self.searcher, "    zarzadzanie     projektami       ")
         self.assertEqual(list(messy.values_list("id", flat=True)), list(normal.values_list("id", flat=True)))
+
+    def test_word_only_in_description_finds_quiz(self):
+        Quiz.objects.create(
+            title="Kolokwium 1",
+            description="Pytania z sieci komputerowych",
+            creator=self.author,
+            folder=self.author.root_folder,
+            visibility=3,
+        )
+        response = self.search("sieci")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("Kolokwium 1", self.public_titles(response))
+
+    def test_mcp_word_only_in_description_finds_quiz(self):
+        Quiz.objects.create(
+            title="Kolokwium 1",
+            description="Pytania z sieci komputerowych",
+            creator=self.author,
+            folder=self.author.root_folder,
+            visibility=3,
+        )
+        self.assertTrue(searchable_quizzes_queryset(self.searcher, "sieci").exists())
