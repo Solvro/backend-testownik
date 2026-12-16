@@ -4,7 +4,7 @@ from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from quizzes.models import Quiz
+from quizzes.models import Folder, FolderType, Quiz
 from quizzes.services.operations import SEARCH_RESULTS_LIMIT, searchable_quizzes_queryset
 from users.models import AccountType, User
 
@@ -163,3 +163,59 @@ class QuizSearchTests(APITestCase):
             self.create_public_quiz(f"Fizyka {number}")
         response = self.search("fizyka")
         self.assertEqual(len(self.public_titles(response)), SEARCH_RESULTS_LIMIT)
+
+    def test_quiz_in_trash_is_not_found(self):
+        trash = Folder.objects.get(owner=self.author, folder_type=FolderType.TRASH)
+        Quiz.objects.create(
+            title="Ukryty quiz",
+            description="ukryty",
+            creator=self.author,
+            folder=trash,
+            visibility=3,
+        )
+        response = self.search("ukryty")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.public_titles(response), [])
+        self.assertFalse(searchable_quizzes_queryset(self.searcher, "ukryty").exists())
+
+    def test_private_and_unlisted_quizzes_are_not_found(self):
+        Quiz.objects.create(
+            title="Ukryty prywatny",
+            creator=self.author,
+            folder=self.author.root_folder,
+            visibility=0,
+        )
+        Quiz.objects.create(
+            title="Ukryty z linkiem",
+            creator=self.author,
+            folder=self.author.root_folder,
+            visibility=2,
+        )
+        response = self.search("ukryty")
+        self.assertEqual(self.public_titles(response), [])
+        self.assertFalse(searchable_quizzes_queryset(self.searcher, "ukryty").exists())
+
+    def test_guest_quiz_matched_by_description_is_not_found(self):
+        guest = User.objects.create_guest_user()
+        Quiz.objects.create(
+            title="Quiz goscia",
+            description="ukryty opis",
+            creator=guest,
+            folder=guest.root_folder,
+            visibility=3,
+        )
+        response = self.search("ukryty")
+        self.assertEqual(self.public_titles(response), [])
+        self.assertFalse(searchable_quizzes_queryset(self.searcher, "ukryty").exists())
+
+    def test_non_student_does_not_get_public_quizzes(self):
+        lecturer = User.objects.create(
+            email="lecturer@example.com",
+            first_name="Jan",
+            last_name="Wykladowca",
+            account_type=AccountType.LECTURER,
+        )
+        self.client.force_authenticate(user=lecturer)
+        response = self.client.get(reverse("search-quizzes"), {"query": "zarzadzanie"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["public_quizzes"], [])
