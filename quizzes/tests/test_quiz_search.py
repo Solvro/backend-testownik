@@ -5,7 +5,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from quizzes.models import Quiz
-from quizzes.services.operations import searchable_quizzes_queryset
+from quizzes.services.operations import SEARCH_RESULTS_LIMIT, searchable_quizzes_queryset
 from users.models import AccountType, User
 
 
@@ -128,3 +128,38 @@ class QuizSearchTests(APITestCase):
             visibility=3,
         )
         self.assertTrue(searchable_quizzes_queryset(self.searcher, "sieci").exists())
+
+    def create_public_quiz(self, title, description=""):
+        return Quiz.objects.create(
+            title=title,
+            description=description,
+            creator=self.author,
+            folder=self.author.root_folder,
+            visibility=3,
+        )
+
+    def test_title_match_ranks_above_description_match(self):
+        self.create_public_quiz("Sieci komputerowe")
+        self.create_public_quiz("Kolokwium 1", description="Pytania z sieci")
+        response = self.search("sieci")
+        self.assertEqual(self.public_titles(response), ["Sieci komputerowe", "Kolokwium 1"])
+
+    def test_exact_title_ranks_first(self):
+        self.create_public_quiz("Algorytmy")
+        self.create_public_quiz("Zaawansowane algorytmy")
+        self.create_public_quiz("Algorytmy 2")
+        response = self.search("algorytmy")
+        self.assertEqual(self.public_titles(response), ["Algorytmy", "Algorytmy 2", "Zaawansowane algorytmy"])
+
+    def test_mcp_results_are_ranked(self):
+        self.create_public_quiz("Algorytmy")
+        self.create_public_quiz("Kolokwium", description="algorytmy")
+        self.create_public_quiz("Zaawansowane algorytmy")
+        titles = list(searchable_quizzes_queryset(self.searcher, "algorytmy").values_list("title", flat=True))
+        self.assertEqual(titles, ["Algorytmy", "Zaawansowane algorytmy", "Kolokwium"])
+
+    def test_public_results_are_limited(self):
+        for number in range(SEARCH_RESULTS_LIMIT + 5):
+            self.create_public_quiz(f"Fizyka {number}")
+        response = self.search("fizyka")
+        self.assertEqual(len(self.public_titles(response)), SEARCH_RESULTS_LIMIT)
