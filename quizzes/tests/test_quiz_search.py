@@ -245,3 +245,25 @@ class QuizSearchTests(APITestCase):
         self.create_public_quiz("Kolokwium", description="algortymy")
         response = self.search("algortymy")
         self.assertEqual(self.public_titles(response), ["Algorytmy", "Kolokwium"])
+
+    def test_abbreviation_and_year_find_quiz(self):
+        self.create_public_quiz("Sztuczna Inteligencja (SI) - 2024")
+        response = self.search("SI 2024")
+        self.assertIn("Sztuczna Inteligencja (SI) - 2024", self.public_titles(response))
+
+    def test_words_find_titles_with_underscore_and_dash(self):
+        self.create_public_quiz("Systemy_operacyjne")
+        self.create_public_quiz("Systemy-operacyjne")
+        response = self.search("systemy operacyjne")
+        titles = self.public_titles(response)
+        self.assertIn("Systemy_operacyjne", titles)
+        self.assertIn("Systemy-operacyjne", titles)
+
+    def test_query_without_polish_l_finds_quiz(self):
+        self.create_public_quiz("Łącza")
+        response = self.search("lacza")
+        self.assertIn("Łącza", self.public_titles(response))
+
+    def test_mcp_query_without_polish_l_finds_quiz(self):
+        self.create_public_quiz("Łącza")
+        self.assertTrue(searchable_quizzes_queryset(self.searcher, "lacza").exists())
