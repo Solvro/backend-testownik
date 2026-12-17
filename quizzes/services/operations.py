@@ -1,10 +1,13 @@
 import random
 from dataclasses import dataclass
 from datetime import timedelta
+from difflib import SequenceMatcher
 
+from django.contrib.postgres.search import TrigramWordSimilarity
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Case, Count, IntegerField, Q, Value, When
+from django.db.models.lookups import GreaterThanOrEqual
 from django.utils import timezone
 
 from quizzes.models import (
@@ -23,6 +26,8 @@ from users.account_levels import active_grants_prefetch
 
 PUBLIC_VISIBILITY = 3
 SEARCH_RESULTS_LIMIT = 50
+FUZZY_POSTGRES_THRESHOLD = 0.5
+FUZZY_FALLBACK_THRESHOLD = 0.75
 UNSET = object()
 
 
@@ -66,17 +71,41 @@ def _contains_all_q(tokens, field, prefix=""):
     return condition
 
 
+def _is_similar_word(token, words):
+    return any(SequenceMatcher(None, token, word).ratio() >= FUZZY_FALLBACK_THRESHOLD for word in words)
+
+
+def _fuzzy_title_q(tokens, prefix=""):
+    if connection.vendor == "postgresql":
+        condition = Q()
+        for token in tokens:
+            similarity = TrigramWordSimilarity(token, f"{prefix}search_title")
+            condition &= Q(GreaterThanOrEqual(similarity, FUZZY_POSTGRES_THRESHOLD))
+        return condition
+    matching_ids = [
+        quiz_id
+        for quiz_id, title in Quiz.objects.values_list("id", "search_title")
+        if all(_is_similar_word(token, title.split()) for token in tokens)
+    ]
+    return Q(**{f"{prefix}id__in": matching_ids})
+
+
 def _search_q(tokens, prefix=""):
-    return _contains_all_q(tokens, "search_title", prefix) | _contains_all_q(tokens, "search_description", prefix)
+    return (
+        _contains_all_q(tokens, "search_title", prefix)
+        | _contains_all_q(tokens, "search_description", prefix)
+        | _fuzzy_title_q(tokens, prefix)
+    )
 
 
 def _search_rank(tokens, prefix=""):
     phrase = " ".join(tokens)
     title = f"{prefix}search_title"
     return Case(
-        When(**{title: phrase}, then=Value(4)),
-        When(**{f"{title}__startswith": phrase}, then=Value(3)),
-        When(_contains_all_q(tokens, "search_title", prefix), then=Value(2)),
+        When(**{title: phrase}, then=Value(5)),
+        When(**{f"{title}__startswith": phrase}, then=Value(4)),
+        When(_contains_all_q(tokens, "search_title", prefix), then=Value(3)),
+        When(_fuzzy_title_q(tokens, prefix), then=Value(2)),
         default=Value(1),
         output_field=IntegerField(),
     )

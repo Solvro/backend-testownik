@@ -219,3 +219,29 @@ class QuizSearchTests(APITestCase):
         response = self.client.get(reverse("search-quizzes"), {"query": "zarzadzanie"})
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data["public_quizzes"], [])
+
+    def test_typo_finds_quiz(self):
+        self.create_public_quiz("Algorytmy")
+        response = self.search("algortymy")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("Algorytmy", self.public_titles(response))
+
+    def test_mcp_typo_finds_quiz(self):
+        self.create_public_quiz("Algorytmy")
+        self.assertTrue(searchable_quizzes_queryset(self.searcher, "algortymy").exists())
+
+    def test_different_word_form_finds_quiz(self):
+        self.create_public_quiz("Bazy danych")
+        response = self.search("baza danych")
+        self.assertIn("Bazy danych", self.public_titles(response))
+
+    def test_unrelated_word_does_not_find_quiz(self):
+        self.create_public_quiz("Algorytmy")
+        response = self.search("fizyka")
+        self.assertNotIn("Algorytmy", self.public_titles(response))
+
+    def test_typo_match_ranks_above_description_match(self):
+        self.create_public_quiz("Algorytmy")
+        self.create_public_quiz("Kolokwium", description="algortymy")
+        response = self.search("algortymy")
+        self.assertEqual(self.public_titles(response), ["Algorytmy", "Kolokwium"])
