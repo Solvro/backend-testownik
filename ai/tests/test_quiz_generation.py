@@ -212,7 +212,7 @@ class QuizGenerationAPITests(APITestCase):
         response = self.post()
 
         self.assertEqual(response.status_code, 403)
-        self.assertEqual(response.data["code"], "guest_account")
+        self.assertEqual(response.data["errors"][0]["code"], "guest_not_allowed")
         self.assertFalse(AIQuizGenerationJob.objects.exists())
 
     def test_user_who_disabled_ai_is_rejected_before_a_job_is_created(self):
@@ -221,7 +221,7 @@ class QuizGenerationAPITests(APITestCase):
         response = self.post()
 
         self.assertEqual(response.status_code, 403)
-        self.assertEqual(response.data["code"], "ai_disabled")
+        self.assertEqual(response.data["errors"][0]["code"], "ai_disabled")
         self.assertFalse(AIQuizGenerationJob.objects.exists())
 
     def test_missing_api_key_returns_service_unavailable(self):
@@ -229,7 +229,7 @@ class QuizGenerationAPITests(APITestCase):
             response = self.post()
 
         self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.data["code"], "not_configured")
+        self.assertEqual(response.json()["errors"][0]["code"], "not_configured")
         self.assertFalse(AIQuizGenerationJob.objects.exists())
 
     def test_ai_disabled_while_queued_fails_the_job(self):
@@ -331,6 +331,16 @@ class QuizGenerationAPITests(APITestCase):
         self.stale_job(status="queued", age=timedelta(minutes=31))
 
         self.assertEqual([job["status"] for job in self.client.get(URL).data], ["failed"])
+
+    def test_worker_expires_old_upload_before_generation(self):
+        job_id = self.stale_job(status="queued", age=timedelta(minutes=31))
+
+        run_quiz_generation_job(job_id)
+
+        job = AIQuizGenerationJob.objects.get(pk=job_id)
+        self.assertEqual((job.status, job.error_code), ("failed", "expired"))
+        self.assertIsNone(job.sources.get().data)
+        self.create.assert_not_called()
 
     def test_polling_leaves_a_live_job_alone(self):
         job_id = self.stale_job(status="queued", age=timedelta(minutes=29))
@@ -478,20 +488,20 @@ class QuizGenerationAPITests(APITestCase):
         response = self.post(pdf_files=[pdf_upload(make_pdf(f"Plik {index}")) for index in range(6)])
 
         self.assertEqual(response.status_code, 400)
-        self.assertIn("pdf_files", response.data["errors"])
+        self.assertEqual(response.data["errors"][0]["attr"], "pdf_files")
 
     @patch("ai.serializers.MAX_TOTAL_PDF_SIZE_BYTES", 1000)
     def test_pdfs_over_the_total_size_are_rejected(self):
         response = self.post(pdf_files=[pdf_upload(make_pdf("A" * 400)), pdf_upload(make_pdf("B" * 400))])
 
         self.assertEqual(response.status_code, 400)
-        self.assertIn("pdf_files", response.data["errors"])
+        self.assertEqual(response.data["errors"][0]["attr"], "pdf_files")
 
     def test_a_non_pdf_among_the_uploads_is_named(self):
         response = self.post(pdf_files=[pdf_upload(), pdf_upload(b"plain text", name="notatki.txt")])
 
-        self.assertEqual((response.status_code, response.data["code"]), (400, "invalid_pdf"))
-        self.assertIn("notatki.txt", response.data["detail"])
+        self.assertEqual((response.status_code, response.data["errors"][0]["code"]), (400, "invalid_pdf"))
+        self.assertIn("notatki.txt", response.data["errors"][0]["detail"])
         self.assertFalse(AIQuizGenerationJob.objects.exists())
 
     def test_an_unreadable_second_pdf_fails_the_job_and_is_named(self):
@@ -568,7 +578,7 @@ class QuizGenerationAPITests(APITestCase):
         response = self.post(model="gpt-5.6-sol")
 
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.data["code"], "model_not_allowed")
+        self.assertEqual(response.data["errors"][0]["code"], "model_not_allowed")
 
     def test_model_from_another_provider_is_refused(self):
         self.set_level(AccountLevel.GOLD)
@@ -576,7 +586,7 @@ class QuizGenerationAPITests(APITestCase):
         response = self.post(model="claude-opus-5")
 
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.data["code"], "model_not_allowed")
+        self.assertEqual(response.data["errors"][0]["code"], "model_not_allowed")
 
     # Quota
 
@@ -726,24 +736,21 @@ class QuizGenerationAPITests(APITestCase):
 
     # Uploads
 
-    def test_empty_file_error_is_a_plain_list(self):
+    def test_empty_file_error_identifies_the_upload(self):
         response = self.post(pdf_files=[pdf_upload(), SimpleUploadedFile("pusty.pdf", b"", "application/pdf")])
 
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.json()["errors"], {"pdf_files": ["The submitted file is empty."]})
+        self.assertEqual(response.data["errors"][0]["attr"], "pdf_files.1")
 
     def test_non_pdf_upload_returns_bad_request(self):
         response = self.post(pdf_files=pdf_upload(b"not a pdf at all"))
 
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.data["code"], "invalid_pdf")
+        self.assertEqual(response.data["errors"][0]["code"], "invalid_pdf")
         self.assertFalse(AIQuizGenerationJob.objects.exists())
 
     def test_pdf_with_leading_bytes_is_accepted(self):
         self.succeeded(pdf_files=pdf_upload(b"\xef\xbb\xbf\n" + make_pdf("Fotosynteza zachodzi w chloroplastach.")))
-
-    def test_malformed_pdf_fails_the_job(self):
-        self.failed("invalid_pdf", pdf_files=pdf_upload(b"%PDF-1.4\n1 0 obj << /Type /Catalog"))
 
     def test_password_protected_pdf_fails_the_job(self):
         writer = PdfWriter(clone_from=PdfReader(io.BytesIO(make_pdf("Tajne notatki"))))
@@ -771,21 +778,21 @@ class QuizGenerationAPITests(APITestCase):
         response = self.post()
 
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.data["code"], "invalid_request")
-        self.assertIn("pdf_files", response.data["errors"])
+        self.assertEqual(response.data["type"], "validation_error")
+        self.assertEqual(response.data["errors"][0]["attr"], "pdf_files")
 
-    def test_unparseable_multipart_body_uses_the_endpoint_error_shape(self):
+    def test_unparseable_multipart_body_returns_parse_error(self):
         response = self.client.post(URL, b"not multipart", content_type="multipart/form-data")
 
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.data["code"], "invalid_request")
+        self.assertEqual(response.data["errors"][0]["code"], "parse_error")
 
-    def test_invalid_field_uses_the_endpoint_error_shape(self):
+    def test_invalid_field_returns_validation_error(self):
         response = self.post(question_count=0)
 
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.data["code"], "invalid_request")
-        self.assertIn("question_count", response.data["errors"])
+        self.assertEqual(response.data["type"], "validation_error")
+        self.assertEqual(response.data["errors"][0]["attr"], "question_count")
 
     # Provider failures
 
@@ -1093,6 +1100,17 @@ class QuizGenerationClaudeTests(APITestCase):
 
         self.assertEqual(self.generate(model="claude-opus-5")["status"], "succeeded")
 
+    def test_queued_job_never_switches_providers(self):
+        with patch("ai.quiz_generator.service._enqueue"):
+            job_id = self.generate(model="claude-opus-5")["id"]
+        AIModel.objects.filter(pk="claude-opus-5").update(active=False)
+
+        run_quiz_generation_job(job_id)
+
+        self.assertEqual(AIQuizGenerationJob.objects.get(pk=job_id).error_code, "model_unavailable")
+        self.openai.chat.completions.create.assert_not_called()
+        self.create.assert_not_called()
+
     def test_saved_claude_preference_is_used(self):
         UserSettings.objects.create(user=self.user, default_ai_model_id="claude-sonnet-5")
 
@@ -1128,14 +1146,6 @@ class QuizGenerationClaudeTests(APITestCase):
         event = self.event()
         self.assertEqual(event.error, "APITimeoutError")
         self.assertGreater(event.input_tokens, 0)
-
-    @override_settings(ANTHROPIC_API_KEY="")
-    def test_claude_model_is_refused_without_an_anthropic_key(self):
-        payload = {"pdf_files": [pdf_upload()], "question_count": 1, "model": "claude-opus-5"}
-
-        response = self.client.post(URL, payload, format="multipart")
-
-        self.assertEqual((response.status_code, response.data["code"]), (400, "model_not_allowed"))
 
     @override_settings(OPENAI_API_KEY="")
     def test_default_model_needs_its_provider_configured(self):

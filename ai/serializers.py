@@ -6,6 +6,7 @@ from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from quizzes.models import QuestionType
+from testownik_core.schema import BadRequestErrorSerializer
 
 from .models import (
     AIAccountLimit,
@@ -544,7 +545,7 @@ class GeneratedQuestionSerializer(serializers.Serializer):
     order = serializers.IntegerField()
     text = serializers.CharField()
     explanation = serializers.CharField(allow_blank=True)
-    type = serializers.ChoiceField(choices=QuestionType.choices)
+    type = serializers.ChoiceField(choices=(QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE))
     is_ai_generated = serializers.BooleanField()
     answers = GeneratedAnswerSerializer(many=True)
 
@@ -556,18 +557,9 @@ class GeneratedQuizSerializer(serializers.Serializer):
     questions = GeneratedQuestionSerializer(many=True)
 
 
-class QuizGenerationErrorSerializer(serializers.Serializer):
-    code = serializers.CharField()
-    detail = serializers.CharField(required=False)
-    errors = serializers.DictField(
-        child=serializers.ListField(child=serializers.CharField()),
-        required=False,
-        help_text="Field errors, present when code is invalid_request.",
-    )
-
-
-class ThrottledSerializer(serializers.Serializer):
-    detail = serializers.CharField()
+class QuizGenerationUnavailableSerializer(serializers.Serializer):
+    type = serializers.ChoiceField(choices=["server_error"])
+    errors = BadRequestErrorSerializer(many=True)
 
 
 class QuizGenerationJobErrorSerializer(serializers.Serializer):
@@ -625,5 +617,7 @@ class QuizGenerationJobSummarySerializer(QuizGenerationJobSerializer):
         read_only_fields = fields
 
 
-class QuizGenerationInProgressSerializer(QuizGenerationErrorSerializer):
+class QuizGenerationInProgressSerializer(serializers.Serializer):
+    code = serializers.CharField()
+    detail = serializers.CharField()
     job_id = serializers.UUIDField(allow_null=True, help_text="Null when that job has finished in the meantime.")

@@ -19,7 +19,7 @@ from django.db import IntegrityError, InterfaceError, OperationalError, connecti
 from django.db.models import F, Q
 from django.utils import timezone
 
-from ai.models import AIQuizGenerationJob, AIQuizGenerationSource, AIUsageScope
+from ai.models import AIModel, AIQuizGenerationJob, AIQuizGenerationSource, AIUsageScope
 from ai.serializers import QuotaDecisionSerializer
 from ai.services import AIUsageAccessDenied, available_models_for_user, check_quota, ensure_ai_access, record_usage
 from users.account_levels import get_effective_account_level
@@ -82,7 +82,7 @@ PROGRESS = {
 def _ensure_can_generate(user):
     require_configured_provider()
     if user.account_type == AccountType.GUEST:
-        raise AIUsageAccessDenied("guest_account")
+        raise AIUsageAccessDenied("guest_not_allowed")
     ensure_ai_access(user)
 
 
@@ -110,10 +110,6 @@ def resolve_requested_model(user, requested: str | None) -> str:
     except UserSettings.DoesNotExist:
         preferred = None
     return preferred if preferred in allowed else ""
-
-
-def _model_for(job) -> str:
-    return job.requested_model or settings.QUIZ_GENERATION_MODEL
 
 
 def _drop_uploads(jobs) -> None:
@@ -190,7 +186,17 @@ def start_quiz_generation(*, user, pdf_files, question_count, difficulty, model=
     if not decision["allowed"]:
         raise QuizGenerationQuotaExceeded(decision)
 
+    if requested_model and decision["resolved_model"] != requested_model:
+        raise QuizGenerationInputError("model_not_allowed", "The selected model is no longer available.")
+
     with transaction.atomic():
+        # A rename moves the foreign key. Keep the original identifier as well so
+        # reusing it for another provider cannot reroute the queued documents.
+        admitted = AIModel.objects.select_for_update().filter(
+            pk=decision["resolved_model"], provider=decision["resolved_provider"], active=True, deleted_at__isnull=True
+        )
+        if not admitted.exists():
+            raise QuizGenerationInputError("model_not_allowed", "The selected model is no longer available.")
         expire_stale_jobs(Job.objects.filter(user=user))
         try:
             with transaction.atomic():
@@ -198,7 +204,8 @@ def start_quiz_generation(*, user, pdf_files, question_count, difficulty, model=
                     user=user,
                     question_count=question_count,
                     difficulty=difficulty,
-                    requested_model=requested_model,
+                    model_id=decision["resolved_model"],
+                    requested_model=decision["resolved_model"],
                     files_total=len(uploads),
                 )
                 AIQuizGenerationSource.objects.bulk_create(
@@ -250,58 +257,62 @@ def _with_reconnect(write):
 
 def run_quiz_generation_job(job_id) -> None:
     """Run one queued job to completion; every outcome is written to the job row."""
-    claimed = Job.objects.filter(pk=job_id, status=Status.QUEUED).update(
+    now = timezone.now()
+    queued = Job.objects.filter(pk=job_id, status=Status.QUEUED)
+    claimed = queued.filter(updated_at__gte=now - STALE_QUEUED_AFTER).update(
         status=Status.RUNNING,
         stage=Stage.READING_PDF,
         progress=PROGRESS[Stage.READING_PDF],
-        started_at=timezone.now(),
-        updated_at=timezone.now(),
+        started_at=now,
+        updated_at=now,
     )
     if not claimed:  # Already taken, finished, expired or deleted.
+        expire_stale_jobs(queued)
         return
-    job = Job.objects.select_related("user").get(pk=job_id)
 
     def report(stage, progress, **fields):
         if stage != Stage.READING_PDF:
-            _drop_uploads([job.pk])  # The text has been read: the uploads are no longer needed.
-        updated = Job.objects.filter(pk=job.pk, status=Status.RUNNING).update(
+            _drop_uploads([job_id])  # The text has been read: the uploads are no longer needed.
+        updated = Job.objects.filter(pk=job_id, status=Status.RUNNING).update(
             stage=stage, progress=progress, updated_at=timezone.now(), **fields
         )
         if not updated:
             raise _JobGone
 
-    sources = [(source.name, bytes(source.data or b"")) for source in job.sources.order_by("order")]
     try:
+        job = Job.objects.select_related("user").get(pk=job_id)
+        sources = [(source.name, bytes(source.data or b"")) for source in job.sources.order_by("order")]
         quiz = generate_quiz_from_pdfs(
             user=job.user,
             sources=sources,
             question_count=job.question_count,
             difficulty=job.difficulty,
-            requested_model=_model_for(job),
+            requested_model=job.requested_model,
+            job_id=job_id,
             report=report,
         )
         _with_reconnect(lambda: _save_result(job, quiz))
     except QuizGenerationQuotaExceeded as error:
         if error.decision["exceeded_window"] == "model_unavailable":
-            _fail(job, "model_unavailable", "No AI model is available for quiz generation right now.")
+            _fail(job_id, "model_unavailable", "No AI model is available for quiz generation right now.")
         else:
             _fail(
-                job,
+                job_id,
                 "quota_exceeded",
                 "Your AI limit does not cover this quiz.",
                 QuotaDecisionSerializer(error.decision).data,
             )
     except AIUsageAccessDenied as error:
-        _fail(job, error.code, "AI features are not available for this account.")
+        _fail(job_id, error.code, "AI features are not available for this account.")
     except QuizGenerationError as error:
-        _fail(job, error.code, error.message)
+        _fail(job_id, error.code, error.message)
     except _JobGone:
-        logger.warning("Quiz generation job %s was expired or deleted before its provider calls", job.pk)
+        logger.warning("Quiz generation job %s was expired or deleted before its provider calls", job_id)
     except Exception:
-        logger.exception("Quiz generation job %s failed", job.pk)
-        _fail(job, "internal_error", "The quiz could not be generated. Try again later.")
+        logger.exception("Quiz generation job %s failed", job_id)
+        _fail(job_id, "internal_error", "The quiz could not be generated. Try again later.")
     finally:
-        _with_reconnect(lambda: _drop_uploads([job.pk]))
+        _with_reconnect(lambda: _drop_uploads([job_id]))
 
 
 def _save_result(job, quiz):
@@ -321,9 +332,9 @@ def _save_result(job, quiz):
         )
 
 
-def _fail(job, code, message, details=None):
+def _fail(job_id, code, message, details=None):
     _with_reconnect(
-        lambda: Job.objects.filter(pk=job.pk, status=Status.RUNNING).update(
+        lambda: Job.objects.filter(pk=job_id, status=Status.RUNNING).update(
             status=Status.FAILED,
             stage=Stage.FAILED,
             error_code=code,
@@ -363,7 +374,7 @@ def _read_sources(sources, report) -> list[list[str]]:
 
 
 def generate_quiz_from_pdfs(
-    *, user, sources, question_count=10, difficulty="medium", requested_model=None, report=_no_report
+    *, user, sources, requested_model, job_id, question_count=10, difficulty="medium", report=_no_report
 ) -> dict:
     """Generate one quiz from one or more PDFs without saving it.
 
@@ -385,7 +396,6 @@ def generate_quiz_from_pdfs(
         fixed_tokens + count_tokens(build_prompt(chunk, chunk_questions, difficulty)) for chunk, chunk_questions in plan
     ]
     output_needed = [_output_tokens_needed(chunk_questions) for _, chunk_questions in plan]
-    requested_model = requested_model or settings.QUIZ_GENERATION_MODEL
     decision = check_quota(
         user,
         estimated_input_tokens=sum(input_tokens),
@@ -399,10 +409,9 @@ def generate_quiz_from_pdfs(
         raise QuizGenerationQuotaExceeded(decision)
     model = decision["resolved_model"]
     provider = decision["resolved_provider"]
-    if model != requested_model:
-        logger.warning(
-            "Quiz generation model %s is not available for user %s; using %s", requested_model, user.pk, model
-        )
+    # Reject both quota fallbacks and an identifier reused after a catalog rename.
+    if model != requested_model or not Job.objects.filter(pk=job_id, model_id=model, model__provider=provider).exists():
+        raise QuizGenerationInputError("model_unavailable", "The selected model is no longer available.")
     client_factory, generate_quiz = adapter_for(provider)
     # Share the budget by need. check_quota admitted the sum of the needs, so every call gets at least its own.
     budget = decision["suggested_max_output_tokens"]
@@ -412,7 +421,7 @@ def generate_quiz_from_pdfs(
 
     generating = PROGRESS[Stage.GENERATING]
     span = PROGRESS[Stage.FINISHING] - generating
-    report(Stage.GENERATING, generating, model_id=model, calls_total=len(plan), calls_done=0)
+    report(Stage.GENERATING, generating, calls_total=len(plan), calls_done=0)
 
     generation_id = uuid4()
     results = []
@@ -441,6 +450,7 @@ def generate_quiz_from_pdfs(
             results.append(result)
             try:
                 _record_chunk_usage(
+                    job_id=job_id,
                     user=user,
                     model=model,
                     provider=provider,
@@ -489,7 +499,7 @@ def _report_quietly(report, *args, **fields):
         logger.exception("Could not report quiz generation progress")
 
 
-def _record_chunk_usage(*, user, model, provider, generation_id, result, question_count, difficulty):
+def _record_chunk_usage(*, job_id, user, model, provider, generation_id, result, question_count, difficulty):
     # Calls that failed without reported usage are still logged, so admin error counts include them.
     metadata = {
         "generation_id": str(generation_id),
@@ -500,16 +510,23 @@ def _record_chunk_usage(*, user, model, provider, generation_id, result, questio
     }
     if result.usage_estimated:
         metadata["usage_estimated"] = True
-    # The request id makes the write repeatable: a second attempt cannot charge twice.
-    _with_reconnect(
-        lambda: record_usage(
+
+    @transaction.atomic
+    def write():
+        # Catalog edits lock the model before moving its foreign keys. Follow the
+        # job's current key even when a late result arrives after expiry.
+        AIModel.objects.select_for_update().filter(pk=model).exists()
+        current_model = Job.objects.filter(pk=job_id).values_list("model_id", flat=True).first()
+        record_usage(
             user=user,
             scope=AIUsageScope.QUIZ_GENERATION,
-            model=model,
+            model=current_model or model,
             request_id=f"quiz-generation:{generation_id}:{result.index}",
             finish_reason=result.finish_reason[:100],
             error=result.error,
             metadata=metadata,
             **result.usage,
         )
-    )
+
+    # The request id makes the write repeatable: a second attempt cannot charge twice.
+    _with_reconnect(write)
