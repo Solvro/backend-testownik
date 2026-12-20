@@ -51,6 +51,7 @@ def migrate_guest_to_user(guest_id: str, target_user: User) -> bool:
                 Comment,
                 Folder,
                 FolderType,
+                QuestionChangeSuggestion,
                 QuestionIssue,
                 Quiz,
                 QuizRating,
@@ -63,6 +64,7 @@ def migrate_guest_to_user(guest_id: str, target_user: User) -> bool:
             # leave them without an author.
             QuizVersion.objects.filter(author=guest).update(author=target_user)
             Comment.objects.filter(author=guest).update(author=target_user)
+            QuestionChangeSuggestion.objects.filter(resolved_by=guest).update(resolved_by=target_user)
             QuestionIssue.objects.filter(user=guest).update(user=target_user)
             # The user's own rating wins; the guest's duplicate would count twice.
             QuizRating.objects.filter(user=guest).exclude(

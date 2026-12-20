@@ -1,6 +1,7 @@
 import logging
 import urllib.parse
 import uuid
+from functools import partial
 
 from django.conf import settings
 from django.db import transaction
@@ -66,6 +67,7 @@ from quizzes.permissions import (
     user_has_quiz_read_access,
 )
 from quizzes.serializers import (
+    AcceptSuggestionSerializer,
     AnswerRecordSerializer,
     AnswerSerializer,
     BulkCreateQuestionsSerializer,
@@ -99,6 +101,7 @@ from quizzes.services.history import (
 )
 from quizzes.services.metadata import get_preview_question
 from quizzes.services.notifications import (
+    notify_comment_created,
     notify_quiz_shared_to_groups,
     notify_quiz_shared_to_users,
 )
@@ -117,7 +120,8 @@ from quizzes.services.stats import (
     get_quiz_stats,
     get_quiz_timeline_stats,
 )
-from quizzes.throttling import CopyQuizThrottle, QuizStatsThrottle
+from quizzes.services.suggestions import accept_suggestion, reject_suggestion
+from quizzes.throttling import CopyQuizThrottle, CreateCommentThrottle, QuizStatsThrottle
 from quizzes.utils import parse_include_values, parse_positive_int_query_param
 from users.account_levels import active_grants_prefetch
 from users.models import AccountType
@@ -1356,6 +1360,10 @@ class CommentViewSet(viewsets.ModelViewSet):
         the user can read (owner, shared, or public).
       - Create validates quiz read access.
       - Only the author can modify or delete their own comments.
+      - Only people who can edit the quiz accept or reject suggestions.
+
+    A comment on a question can carry a `suggestion` to change it. It is set
+    when creating the comment and cannot be edited later.
 
     DELETE performs a soft delete — the record is kept but content/author are
     hidden in responses for deleted comments to preserve thread structure.
@@ -1372,10 +1380,15 @@ class CommentViewSet(viewsets.ModelViewSet):
         user = self.request.user
         return (
             Comment.objects.filter(accessible_quizzes_q(user))
-            .select_related("author", "author__photo_image", "author__custom_photo_image", "parent")
+            .select_related("author", "author__photo_image", "author__custom_photo_image", "parent", "suggestion")
             .prefetch_related(active_grants_prefetch("author"))
             .distinct()
         )
+
+    def get_throttles(self):
+        if self.action == "create":
+            return [CreateCommentThrottle()]
+        return super().get_throttles()
 
     def list(self, request, *args, **kwargs):
         if "quiz" not in request.query_params:
@@ -1392,13 +1405,67 @@ class CommentViewSet(viewsets.ModelViewSet):
         quiz = serializer.validated_data["quiz"]
         if not user_has_quiz_read_access(self.request.user, quiz):
             raise PermissionDenied("You do not have access to this quiz.")
-        serializer.save(author=self.request.user)
+        comment = serializer.save(author=self.request.user)
+        transaction.on_commit(partial(notify_comment_created, comment))
 
     def perform_destroy(self, instance: Comment):
         if instance.is_deleted:
             raise ValidationError("Comment is already deleted.")
 
         instance.mark_as_deleted()
+
+    def _comment_to_resolve(self):
+        comment = self.get_object()
+        if not comment.quiz.can_edit(self.request.user):
+            raise PermissionDenied("You do not have permission to edit this quiz")
+        return comment
+
+    @extend_schema(
+        request=AcceptSuggestionSerializer,
+        responses={
+            200: CommentSerializer,
+            400: OpenApiResponse(description="The result would break the rules of the question type"),
+            403: OpenApiResponse(description="No permission to edit the quiz"),
+            404: OpenApiResponse(description="No such comment, or it has no suggestion"),
+            409: OpenApiResponse(
+                description="`code` is `question_changed` when the question changed since the suggestion was made; "
+                "send `force` to apply it anyway. `code` is `resolved` when it was already accepted or rejected."
+            ),
+        },
+    )
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="accept-suggestion",
+        permission_classes=[permissions.IsAuthenticated],
+    )
+    def accept_suggestion(self, request, pk=None):
+        """Applies the suggested change to the question."""
+        comment = self._comment_to_resolve()
+        options = AcceptSuggestionSerializer(data=request.data)
+        options.is_valid(raise_exception=True)
+        accept_suggestion(comment, request=request, **options.validated_data)
+        return Response(self.get_serializer(self.get_object()).data)
+
+    @extend_schema(
+        request=None,
+        responses={
+            200: CommentSerializer,
+            403: OpenApiResponse(description="No permission to edit the quiz"),
+            404: OpenApiResponse(description="No such comment, or it has no suggestion"),
+            409: OpenApiResponse(description="The suggestion was already accepted or rejected"),
+        },
+    )
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="reject-suggestion",
+        permission_classes=[permissions.IsAuthenticated],
+    )
+    def reject_suggestion(self, request, pk=None):
+        """Closes the suggestion without changing the question."""
+        reject_suggestion(self._comment_to_resolve(), user=request.user)
+        return Response(self.get_serializer(self.get_object()).data)
 
 
 class LibraryView(APIView):

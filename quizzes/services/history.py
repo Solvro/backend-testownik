@@ -61,28 +61,30 @@ def _id(value):
     return None if value is None else str(value)
 
 
+def question_snapshot(question):
+    """The question content as plain data, with answers in a stable order."""
+    return {
+        "id": str(question.id),
+        **{field: getattr(question, field) for field in QUESTION_FIELDS},
+        "image_upload": _id(question.image_upload_id),
+        "answers": [
+            {
+                "id": str(answer.id),
+                **{field: getattr(answer, field) for field in ANSWER_FIELDS},
+                "image_upload": _id(answer.image_upload_id),
+            }
+            for answer in sorted(question.answers.all(), key=lambda a: (a.order, str(a.id)))
+        ],
+    }
+
+
 def build_snapshot(quiz):
     """The quiz content as plain data, in a stable order."""
     questions = Question.objects.filter(quiz=quiz).prefetch_related("answers").order_by("order", "id")
     return {
         "title": quiz.title,
         "description": quiz.description or "",
-        "questions": [
-            {
-                "id": str(question.id),
-                **{field: getattr(question, field) for field in QUESTION_FIELDS},
-                "image_upload": _id(question.image_upload_id),
-                "answers": [
-                    {
-                        "id": str(answer.id),
-                        **{field: getattr(answer, field) for field in ANSWER_FIELDS},
-                        "image_upload": _id(answer.image_upload_id),
-                    }
-                    for answer in sorted(question.answers.all(), key=lambda a: (a.order, str(a.id)))
-                ],
-            }
-            for question in questions
-        ],
+        "questions": [question_snapshot(question) for question in questions],
     }
 
 
