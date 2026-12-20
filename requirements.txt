@@ -20,7 +20,7 @@ Authlib==1.9.11
 nh3==0.3.8
 Pillow==13.0.0
 django-storages[s3]==1.14.6
-django-unfold==0.111.0
+django-unfold==0.112.0
 django-mcp-server==0.5.7
 drf-standardized-errors==0.16.0
 mcp==1.30.0
