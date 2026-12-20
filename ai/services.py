@@ -349,13 +349,7 @@ def _quota_decision(
     }
 
 
-def check_quota(
-    user,
-    estimated_input_tokens=None,
-    scope=None,
-    requested_model=None,
-    available_providers=None,
-):
+def ensure_ai_access(user):
     if not user.is_active:
         raise AIUsageAccessDenied("account_disabled")
     try:
@@ -364,6 +358,24 @@ def check_quota(
         ai_disabled = False
     if ai_disabled:
         raise AIUsageAccessDenied("ai_disabled")
+
+
+def check_quota(
+    user,
+    estimated_input_tokens=None,
+    scope=None,
+    requested_model=None,
+    available_providers=None,
+    min_output_tokens=MIN_OUTPUT_TOKENS,
+    max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
+):
+    """Decide whether a request may run.
+
+    ``min_output_tokens`` is the output the request needs to be useful, which
+    admission and the projected reset time account for; ``max_output_tokens``
+    bounds the suggested output budget. The defaults fit a single chat turn.
+    """
+    ensure_ai_access(user)
 
     now = timezone.now()
     settings = AIUsageSettings.load()
@@ -413,7 +425,7 @@ def check_quota(
         else Decimal("0")
     )
     minimum_request_cost = (
-        estimated_input_cost + pricing.output_weight * MIN_OUTPUT_TOKENS if pricing is not None else Decimal("0")
+        estimated_input_cost + pricing.output_weight * min_output_tokens if pricing is not None else Decimal("0")
     )
     preblocked = bool(remaining_values) and pricing is not None and minimum_request_cost > min(remaining_values) + grace
     if preblocked and exceeded is None:
@@ -460,7 +472,7 @@ def check_quota(
                 fallback_resets_at = grant.issued_at + timedelta(seconds=settings.fallback_throttle_seconds)
                 allowed = True
     if not settings.limits_enabled:
-        suggested = DEFAULT_MAX_OUTPUT_TOKENS
+        suggested = max_output_tokens
     elif quota_tier == "fallback":
         suggested = max(
             MIN_OUTPUT_TOKENS,
@@ -473,9 +485,10 @@ def check_quota(
                 remaining_values,
                 grace,
                 estimated_input_tokens=estimated_input_tokens,
+                maximum=max_output_tokens,
             )
             if pricing is not None
-            else DEFAULT_MAX_OUTPUT_TOKENS
+            else max_output_tokens
         )
     resets = []
     if quota_exceeded in {"session", "weekly"}:
