@@ -87,6 +87,17 @@ class FolderParentValidationTests(FolderHierarchyTestCase):
                 self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
                 self.assert_parent(self.grandchild, self.root)
 
+    def test_empty_parent_without_a_root_folder_keeps_the_folder_at_the_top_level(self):
+        User.objects.filter(pk=self.user.pk).update(root_folder=None)
+        self.client.force_authenticate(user=User.objects.get(pk=self.user.pk))
+        for method in ("patch", "move"):
+            with self.subTest(method=method):
+                Folder.objects.filter(pk=self.child.pk).update(parent=self.parent)
+                self.child.refresh_from_db()
+                response = self.change_parent(method, self.child, None)
+                self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+                self.assert_parent(self.child, None)
+
     def test_rename_and_move_checks_the_new_name(self):
         self.create_folder("Taken", self.root)
         response = self.patch_folder(self.child, {"name": "Taken", "parent": str(self.root.pk)})
@@ -140,6 +151,28 @@ class FolderCycleTests(FolderHierarchyTestCase):
         response = self.patch_folder(self.parent, {"parent": str(self.root.pk)})
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
         self.assertEqual(self.path(self.grandchild), [self.root.name, "Parent", "Child", "Grandchild"])
+
+    def test_root_folder_can_only_be_taken_out_of_another_folder(self):
+        for url, field in (
+            (reverse("folder-detail", kwargs={"pk": self.root.pk}), "parent"),
+            (reverse("folder-move", kwargs={"pk": self.root.pk}), "parent_id"),
+        ):
+            with self.subTest(field=field):
+                Folder.objects.filter(pk=self.root.pk).update(parent=self.child)
+                self.client.force_authenticate(user=User.objects.get(pk=self.user.pk))
+                request = self.client.patch if field == "parent" else self.client.post
+
+                response = request(url, {field: str(self.parent.pk)}, format="json")
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+                self.assert_parent(self.root, self.child)
+
+                response = request(url, {field: None}, format="json")
+                self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+                self.assert_parent(self.root, None)
+
+        response = self.client.delete(reverse("folder-detail", kwargs={"pk": self.parent.pk}))
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertTrue(Folder.objects.filter(pk=self.root.pk).exists())
 
     def test_folder_can_be_moved_into_a_cycle_it_is_not_part_of(self):
         Folder.objects.filter(pk=self.parent.pk).update(parent=self.grandchild)

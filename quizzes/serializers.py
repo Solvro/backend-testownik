@@ -17,7 +17,7 @@ from quizzes.models import (
     QuizVersion,
     SharedQuiz,
 )
-from quizzes.services.folders import validate_folder_move
+from quizzes.services.folders import top_level_parent, validate_folder_move
 from quizzes.services.history import decode_snapshot
 from uploads.models import UploadedImage
 from users.models import StudyGroup, User, UserSettings
@@ -771,9 +771,7 @@ class FolderSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"parent": f"Cannot move {folder_type} folder."})
 
         if instance and "parent" in attrs:
-            parent = attrs["parent"]
-            if parent is None and not instance.is_root:
-                parent = attrs["parent"] = self.context["request"].user.root_folder
+            parent = attrs["parent"] = attrs["parent"] or top_level_parent(instance)
             if parent != instance.parent:
                 try:
                     validate_folder_move(instance, parent, name=attrs.get("name"))
@@ -805,13 +803,18 @@ class MoveFolderSerializer(serializers.Serializer):
         user = self.context["request"].user
         folder_to_move = self.context["view"].get_object()
 
-        try:
-            parent = Folder.objects.get(id=value or user.root_folder_id, owner=user)
-        except Folder.DoesNotExist:
-            raise serializers.ValidationError("The destination folder does not exist or you do not have access to it.")
+        if value:
+            try:
+                parent = Folder.objects.get(id=value, owner=user)
+            except Folder.DoesNotExist:
+                raise serializers.ValidationError(
+                    "The destination folder does not exist or you do not have access to it."
+                )
+        else:
+            parent = top_level_parent(folder_to_move)
 
         validate_folder_move(folder_to_move, parent)
-        return parent.id
+        return parent and parent.id
 
 
 class QuizSearchResultSerializer(serializers.ModelSerializer):
