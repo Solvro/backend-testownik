@@ -17,6 +17,7 @@ from quizzes.models import (
     QuizVersion,
     SharedQuiz,
 )
+from quizzes.services.folders import validate_folder_move
 from quizzes.services.history import decode_snapshot
 from uploads.models import UploadedImage
 from users.models import StudyGroup, User, UserSettings
@@ -769,6 +770,16 @@ class FolderSerializer(serializers.ModelSerializer):
             if "parent" in attrs:
                 raise serializers.ValidationError({"parent": f"Cannot move {folder_type} folder."})
 
+        if instance and "parent" in attrs:
+            parent = attrs["parent"]
+            if parent is None and not instance.is_root:
+                parent = attrs["parent"] = self.context["request"].user.root_folder
+            if parent != instance.parent:
+                try:
+                    validate_folder_move(instance, parent, name=attrs.get("name"))
+                except serializers.ValidationError as error:
+                    raise serializers.ValidationError({"parent": error.detail}) from error
+
         return attrs
 
     def validate_parent(self, value):
@@ -794,41 +805,13 @@ class MoveFolderSerializer(serializers.Serializer):
         user = self.context["request"].user
         folder_to_move = self.context["view"].get_object()
 
-        if folder_to_move.is_root:
-            raise serializers.ValidationError("The root folder cannot be moved.")
+        try:
+            parent = Folder.objects.get(id=value or user.root_folder_id, owner=user)
+        except Folder.DoesNotExist:
+            raise serializers.ValidationError("The destination folder does not exist or you do not have access to it.")
 
-        if (
-            Folder.objects.filter(owner=user, parent_id=value, name=folder_to_move.name)
-            .exclude(id=folder_to_move.id)
-            .exists()
-        ):
-            raise serializers.ValidationError(
-                f"A folder with the name '{folder_to_move.name}' already exists in this destination."
-            )
-
-        if value:
-            try:
-                target_parent = Folder.objects.get(id=value, owner=user)
-            except Folder.DoesNotExist:
-                raise serializers.ValidationError(
-                    "The destination folder does not exist or you do not have access to it."
-                )
-
-            if str(value) == str(folder_to_move.id):
-                raise serializers.ValidationError("You cannot move a folder into itself.")
-
-            if target_parent.folder_type in Folder.PROTECTED_FOLDER_TYPES:
-                raise serializers.ValidationError(
-                    f"Cannot move folders into {target_parent.get_folder_type_display().lower()} folder."
-                )
-
-            current = target_parent
-            while current:
-                if current.id == folder_to_move.id:
-                    raise serializers.ValidationError("You cannot move a folder into its own subfolder.")
-                current = current.parent
-
-        return value
+        validate_folder_move(folder_to_move, parent)
+        return parent.id
 
 
 class QuizSearchResultSerializer(serializers.ModelSerializer):
