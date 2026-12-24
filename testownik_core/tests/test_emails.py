@@ -70,7 +70,7 @@ class EmailServiceTests(SimpleTestCase):
         self.assertEqual(call_kwargs["body"], "Rendered Base TXT")
 
         # Check send called
-        mock_email.send.assert_called_once_with(fail_silently=True)
+        mock_email.send.assert_called_once_with()
         mock_email.attach_alternative.assert_called_once_with(
             "<html><body>Rendered Base HTML</body></html>", "text/html"
         )
