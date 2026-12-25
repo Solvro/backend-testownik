@@ -4,7 +4,7 @@ import uuid
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Avg, Count, Prefetch, Q
+from django.db.models import Avg, Count, Prefetch, ProtectedError, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.html import escape
@@ -88,6 +88,7 @@ from quizzes.serializers import (
     SharedQuizSerializer,
     quiz_with_content,
 )
+from quizzes.services.folders import folder_with_ancestors
 from quizzes.services.history import (
     decode_snapshot,
     ensure_baseline,
@@ -119,6 +120,7 @@ from quizzes.services.stats import (
 )
 from quizzes.throttling import CopyQuizThrottle, QuizStatsThrottle
 from quizzes.utils import parse_include_values, parse_positive_int_query_param
+from testownik_core.schema import BadRequestResponseSerializer
 from users.account_levels import active_grants_prefetch
 from users.models import AccountType
 
@@ -1268,6 +1270,20 @@ class QuestionViewSet(
         return Response({"current_question": new_question.id if new_question else None}, status=status.HTTP_200_OK)
 
 
+class FolderDeleteConflict(APIException):
+    status_code = status.HTTP_409_CONFLICT
+
+
+@extend_schema_view(
+    destroy=extend_schema(
+        responses={
+            204: OpenApiResponse(description="Folder and its subfolders deleted"),
+            409: OpenApiResponse(
+                BadRequestResponseSerializer, description="The folder or one of its subfolders contains quizzes"
+            ),
+        }
+    )
+)
 class FolderViewSet(viewsets.ModelViewSet):
     serializer_class = FolderSerializer
     queryset = Folder.objects.all()
@@ -1287,7 +1303,17 @@ class FolderViewSet(viewsets.ModelViewSet):
             raise PermissionDenied("Cannot delete root folder.")
         if instance.folder_type in Folder.PROTECTED_FOLDER_TYPES:
             raise PermissionDenied(f"Cannot delete {instance.get_folder_type_display().lower()} folder.")
-        instance.delete()
+
+        root_parent = Folder.objects.filter(subfolders__root_owner=self.request.user).first()
+        if root_parent and instance in folder_with_ancestors(root_parent):
+            raise FolderDeleteConflict("Cannot delete a folder that contains the root folder.", "folder_contains_root")
+
+        try:
+            instance.delete()
+        except ProtectedError as error:
+            raise FolderDeleteConflict(
+                "Cannot delete a folder that contains quizzes. Move or delete them first.", "folder_not_empty"
+            ) from error
 
     @action(detail=True, methods=["post"], serializer_class=MoveFolderSerializer)
     def move(self, request, pk=None):
@@ -1411,7 +1437,7 @@ class LibraryView(APIView):
         # Precompute IDs of all folders the user can directly access.
         accessible_folder_ids = set(Folder.objects.filter(self._access_predicate(user)).values_list("id", flat=True))
 
-        folder = Folder.objects.filter(id=folder_id).only("id", "parent_id", "folder_type", "owner_id").first()
+        folder = Folder.objects.filter(id=folder_id).select_related("owner").first()
         if not folder:
             return False
 
@@ -1422,16 +1448,7 @@ class LibraryView(APIView):
         if folder_id in accessible_folder_ids:
             return True
 
-        # Walk up the ancestor chain using lightweight queries and check access in-memory.
-        current_parent_id = folder.parent_id
-        while current_parent_id:
-            if current_parent_id in accessible_folder_ids:
-                return True
-            parent = Folder.objects.filter(id=current_parent_id).only("id", "parent_id").first()
-            if not parent:
-                break
-            current_parent_id = parent.parent_id
-        return False
+        return any(ancestor.id in accessible_folder_ids for ancestor in folder_with_ancestors(folder))
 
     def _get_subfolders(self, user, folder_id):
         return (
@@ -1460,17 +1477,11 @@ class LibraryView(APIView):
 
     def _build_breadcrumbs(self, user, folder_id):
         try:
-            folder = Folder.objects.get(id=folder_id)
+            folder = Folder.objects.select_related("owner").get(id=folder_id)
         except Folder.DoesNotExist:
             return []
 
-        chain = []
-        current = folder
-        while current:
-            chain.append(current)
-            current = current.parent
-
-        chain.reverse()
+        chain = folder_with_ancestors(folder)[::-1]
 
         accessible_ids = set(
             Folder.objects.filter(
