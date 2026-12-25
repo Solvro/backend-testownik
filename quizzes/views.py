@@ -1120,7 +1120,8 @@ class SharedQuizViewSet(viewsets.ModelViewSet):
             elif shared_quiz.study_group:
                 notify_quiz_shared_to_groups(shared_quiz.quiz, shared_quiz.study_group)
 
-        transaction.on_commit(send_notification)
+        # The share is already saved, so a queue error is logged instead of failing the request.
+        transaction.on_commit(send_notification, robust=True)
 
     def perform_destroy(self, instance):
         instance.delete()
