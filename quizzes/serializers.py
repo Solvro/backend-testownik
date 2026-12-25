@@ -17,6 +17,7 @@ from quizzes.models import (
     QuizVersion,
     SharedQuiz,
 )
+from quizzes.services.folders import top_level_parent, validate_folder_move
 from quizzes.services.history import decode_snapshot
 from uploads.models import UploadedImage
 from users.models import StudyGroup, User, UserSettings
@@ -731,6 +732,21 @@ class SharedQuizSerializer(serializers.ModelSerializer):
         ]
         optional_fields = ["user_id", "study_group_id", "allow_edit"]
 
+    def _validate_unchanged(self, field, value):
+        """The quiz and the recipient identify a share, so they are fixed once it exists."""
+        if self.instance and getattr(self.instance, f"{field}_id") != value.pk:
+            raise serializers.ValidationError(f"Cannot change the {field.replace('_', ' ')} of an existing share")
+        return value
+
+    def validate_quiz_id(self, value):
+        return self._validate_unchanged("quiz", value)
+
+    def validate_user_id(self, value):
+        return self._validate_unchanged("user", value)
+
+    def validate_study_group_id(self, value):
+        return self._validate_unchanged("study_group", value)
+
     def validate(self, attrs):
         user = attrs.get("user")
         study_group = attrs.get("study_group")
@@ -769,6 +785,14 @@ class FolderSerializer(serializers.ModelSerializer):
             if "parent" in attrs:
                 raise serializers.ValidationError({"parent": f"Cannot move {folder_type} folder."})
 
+        if instance and "parent" in attrs:
+            parent = attrs["parent"] = attrs["parent"] or top_level_parent(instance)
+            if parent != instance.parent:
+                try:
+                    validate_folder_move(instance, parent, name=attrs.get("name"))
+                except serializers.ValidationError as error:
+                    raise serializers.ValidationError({"parent": error.detail}) from error
+
         return attrs
 
     def validate_parent(self, value):
@@ -794,41 +818,18 @@ class MoveFolderSerializer(serializers.Serializer):
         user = self.context["request"].user
         folder_to_move = self.context["view"].get_object()
 
-        if folder_to_move.is_root:
-            raise serializers.ValidationError("The root folder cannot be moved.")
-
-        if (
-            Folder.objects.filter(owner=user, parent_id=value, name=folder_to_move.name)
-            .exclude(id=folder_to_move.id)
-            .exists()
-        ):
-            raise serializers.ValidationError(
-                f"A folder with the name '{folder_to_move.name}' already exists in this destination."
-            )
-
         if value:
             try:
-                target_parent = Folder.objects.get(id=value, owner=user)
+                parent = Folder.objects.get(id=value, owner=user)
             except Folder.DoesNotExist:
                 raise serializers.ValidationError(
                     "The destination folder does not exist or you do not have access to it."
                 )
+        else:
+            parent = top_level_parent(folder_to_move)
 
-            if str(value) == str(folder_to_move.id):
-                raise serializers.ValidationError("You cannot move a folder into itself.")
-
-            if target_parent.folder_type in Folder.PROTECTED_FOLDER_TYPES:
-                raise serializers.ValidationError(
-                    f"Cannot move folders into {target_parent.get_folder_type_display().lower()} folder."
-                )
-
-            current = target_parent
-            while current:
-                if current.id == folder_to_move.id:
-                    raise serializers.ValidationError("You cannot move a folder into its own subfolder.")
-                current = current.parent
-
-        return value
+        validate_folder_move(folder_to_move, parent)
+        return parent and parent.id
 
 
 class QuizSearchResultSerializer(serializers.ModelSerializer):
@@ -997,7 +998,7 @@ class CommentSerializer(serializers.ModelSerializer):
 
     def validate(self, data):
         question = data.get("question")
-        quiz = data.get("quiz")
+        quiz = data.get("quiz") or (self.instance.quiz if self.instance else None)
 
         if question and quiz and str(question.quiz_id) != str(quiz.id):
             raise serializers.ValidationError({"question": "This question does not belong to the selected quiz"})

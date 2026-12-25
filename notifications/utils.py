@@ -20,7 +20,6 @@ def send_notification(
     cta_description: str | None = None,
     reply_to: list[str] | None = None,
     from_email: str | None = None,
-    connection=None,
     fail_silently: bool = True,
 ) -> Notification:
     """
@@ -71,7 +70,6 @@ def send_notification(
             cta_description=cta_description,
             reply_to=reply_to,
             from_email=from_email,
-            connection=connection,
             fail_silently=fail_silently,
         )
     elif notification_type == NotificationType.PUSH:
@@ -90,7 +88,6 @@ def _dispatch_email(
     cta_description: str | None,
     reply_to: list[str] | None,
     from_email: str | None,
-    connection,
     fail_silently: bool,
 ) -> None:
     """Send the e-mail for `notification` and persist the delivery result on it."""
@@ -113,7 +110,6 @@ def _dispatch_email(
             cta_description=cta_description,
             reply_to=reply_to,
             from_email=from_email,
-            connection=connection,
             fail_silently=fail_silently,
         )
     except Exception as exc:

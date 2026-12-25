@@ -349,7 +349,6 @@ SPECTACULAR_SETTINGS = spectacular.SPECTACULAR_SETTINGS
 # `manage.py db_worker --backend background --queue-name '*'`.
 # In development it runs inline by default, so no separate worker is needed; set
 # BACKGROUND_TASKS_INLINE=False to queue it (e.g. to watch quiz generation progress).
-# Keep the existing email task behavior on the default backend.
 BACKGROUND_TASKS_INLINE = os.getenv("BACKGROUND_TASKS_INLINE", str(DEBUG)).lower() in ("1", "true", "yes")
 TASKS = {
     "default": {
@@ -361,7 +360,7 @@ TASKS = {
             if BACKGROUND_TASKS_INLINE
             else "django_tasks_db.DatabaseBackend"
         ),
-        "QUEUES": ["images", "ai"],
+        "QUEUES": ["images", "ai", "emails"],
     },
 }
 
