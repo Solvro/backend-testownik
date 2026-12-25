@@ -732,6 +732,21 @@ class SharedQuizSerializer(serializers.ModelSerializer):
         ]
         optional_fields = ["user_id", "study_group_id", "allow_edit"]
 
+    def _validate_unchanged(self, field, value):
+        """The quiz and the recipient identify a share, so they are fixed once it exists."""
+        if self.instance and getattr(self.instance, f"{field}_id") != value.pk:
+            raise serializers.ValidationError(f"Cannot change the {field.replace('_', ' ')} of an existing share")
+        return value
+
+    def validate_quiz_id(self, value):
+        return self._validate_unchanged("quiz", value)
+
+    def validate_user_id(self, value):
+        return self._validate_unchanged("user", value)
+
+    def validate_study_group_id(self, value):
+        return self._validate_unchanged("study_group", value)
+
     def validate(self, attrs):
         user = attrs.get("user")
         study_group = attrs.get("study_group")
@@ -983,7 +998,7 @@ class CommentSerializer(serializers.ModelSerializer):
 
     def validate(self, data):
         question = data.get("question")
-        quiz = data.get("quiz")
+        quiz = data.get("quiz") or (self.instance.quiz if self.instance else None)
 
         if question and quiz and str(question.quiz_id) != str(quiz.id):
             raise serializers.ValidationError({"question": "This question does not belong to the selected quiz"})
