@@ -4,7 +4,7 @@ import uuid
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Avg, Count, Prefetch, ProtectedError, Q
+from django.db.models import Avg, Count, OuterRef, Prefetch, ProtectedError, Q, Subquery
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.html import escape
@@ -371,8 +371,15 @@ class QuizViewSet(viewsets.ModelViewSet):
                     questions_count=Count("questions", distinct=True),
                     avg_rating=Avg("ratings__score"),
                     review_count=Count("ratings", distinct=True),
+                    _last_used_at=Subquery(
+                        QuizSession.objects.filter(quiz=OuterRef("pk"), user=user)
+                        .order_by("-updated_at")
+                        .values("updated_at")[:1]
+                    ),
                 )
                 .prefetch_related(
+                    Prefetch("folder__quizzes", queryset=Quiz.objects.only("id", "folder_id")),
+                    Prefetch("folder__subfolders", queryset=Folder.objects.only("id", "parent_id")),
                     Prefetch("ratings", queryset=QuizRating.objects.filter(user=user), to_attr="_user_rating"),
                     active_grants_prefetch("creator"),
                 )
@@ -380,7 +387,19 @@ class QuizViewSet(viewsets.ModelViewSet):
 
         queryset = Quiz.objects.all()
 
-        if self.action in ("retrieve", "copy", "metadata", "progress", "record_answer"):
+        if self.action in (
+            "progress",
+            "record_answer",
+            "stats",
+            "stats_timeline",
+            "stats_sessions",
+            "stats_hardest_questions",
+            "stats_hourly",
+        ):
+            # These only need the quiz itself and the folder for permission checks, not its questions.
+            return queryset.select_related("folder__owner")
+
+        if self.action in ("retrieve", "copy", "metadata"):
             queryset = queryset.select_related(
                 "creator",
                 "creator__photo_image",

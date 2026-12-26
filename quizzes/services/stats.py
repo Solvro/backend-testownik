@@ -1,7 +1,7 @@
 from datetime import timedelta
 
-from django.db.models import Avg, Count, Max, OuterRef, Q, Subquery, Sum
-from django.db.models.functions import ExtractHour, TruncDate
+from django.db.models import Avg, Count, F, Max, Q, Sum, Window
+from django.db.models.functions import ExtractHour, RowNumber, TruncDate
 from django.utils import timezone
 
 from quizzes.models import AnswerRecord, QuizSession
@@ -75,19 +75,21 @@ def get_quiz_stats(quiz, user=None, *, include_per_question: bool = False) -> di
 
     # Aggregate first answers per user/question. The `id` tiebreaker keeps the
     # picked row deterministic when two answers share `answered_at`.
-    scoped_answers = AnswerRecord.objects.filter(session__in=sessions)
-    first_answers = scoped_answers.filter(
-        id=Subquery(
-            scoped_answers.filter(
-                session__user_id=OuterRef("session__user_id"),
-                question_id=OuterRef("question_id"),
+    first_answers = (
+        AnswerRecord.objects.filter(session__in=sessions)
+        .annotate(
+            attempt=Window(
+                RowNumber(),
+                partition_by=[F("session__user_id"), F("question_id")],
+                order_by=["answered_at", "id"],
             )
-            .order_by("answered_at", "id")
-            .values("id")[:1]
         )
+        .filter(attempt=1)
+        .values("id")
     )
-
-    first_aggregates = first_answers.aggregate(total=Count("id"), correct=Count("id", filter=Q(was_correct=True)))
+    first_aggregates = AnswerRecord.objects.filter(id__in=first_answers).aggregate(
+        total=Count("id"), correct=Count("id", filter=Q(was_correct=True))
+    )
     first_total = first_aggregates["total"] or 0
     first_correct = first_aggregates["correct"] or 0
     first_answer_accuracy = round(first_correct / first_total * 100, 2) if first_total > 0 else 0.0
