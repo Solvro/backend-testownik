@@ -286,7 +286,7 @@ class SearchQuizzesView(APIView):
         ],
     )
     def get(self, request):
-        query = urllib.parse.unquote(request.query_params.get("query", ""))
+        query = urllib.parse.unquote(request.query_params.get("query", "")).strip()
         if not query:
             raise ValidationError("Query parameter is required")
 

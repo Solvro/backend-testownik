@@ -1,10 +1,13 @@
 import random
 from dataclasses import dataclass
 from datetime import timedelta
+from difflib import SequenceMatcher
 
+from django.contrib.postgres.search import TrigramWordSimilarity
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
-from django.db.models import Count, Q
+from django.db import connection, transaction
+from django.db.models import Case, Count, IntegerField, Q, Value, When
+from django.db.models.lookups import GreaterThanOrEqual
 from django.utils import timezone
 
 from quizzes.models import (
@@ -18,9 +21,13 @@ from quizzes.models import (
 )
 from quizzes.permissions import DELETED_QUIZ_MESSAGE, not_guest_owned_q, quiz_is_deleted, user_has_quiz_read_access
 from quizzes.services.normalizer import normalize
+from quizzes.services.search import search_tokens
 from users.account_levels import active_grants_prefetch
 
 PUBLIC_VISIBILITY = 3
+SEARCH_RESULTS_LIMIT = 50
+FUZZY_POSTGRES_THRESHOLD = 0.5
+FUZZY_FALLBACK_THRESHOLD = 0.75
 UNSET = object()
 
 
@@ -57,8 +64,58 @@ def owned_quizzes_queryset(user):
     )
 
 
+def _contains_all_q(tokens, field, prefix=""):
+    condition = Q()
+    for token in tokens:
+        condition &= Q(**{f"{prefix}{field}__contains": token})
+    return condition
+
+
+def _is_similar_word(token, words):
+    return any(SequenceMatcher(None, token, word).ratio() >= FUZZY_FALLBACK_THRESHOLD for word in words)
+
+
+def _fuzzy_title_q(tokens, prefix=""):
+    if connection.vendor == "postgresql":
+        condition = Q()
+        for token in tokens:
+            similarity = TrigramWordSimilarity(token, f"{prefix}search_title")
+            condition &= Q(GreaterThanOrEqual(similarity, FUZZY_POSTGRES_THRESHOLD))
+        return condition
+    matching_ids = [
+        quiz_id
+        for quiz_id, title in Quiz.objects.values_list("id", "search_title")
+        if all(_is_similar_word(token, title.split()) for token in tokens)
+    ]
+    return Q(**{f"{prefix}id__in": matching_ids})
+
+
+def _search_q(tokens, prefix=""):
+    return (
+        _contains_all_q(tokens, "search_title", prefix)
+        | _contains_all_q(tokens, "search_description", prefix)
+        | _fuzzy_title_q(tokens, prefix)
+    )
+
+
+def _search_rank(tokens, prefix=""):
+    phrase = " ".join(tokens)
+    title = f"{prefix}search_title"
+    return Case(
+        When(**{title: phrase}, then=Value(5)),
+        When(**{f"{title}__startswith": phrase}, then=Value(4)),
+        When(_contains_all_q(tokens, "search_title", prefix), then=Value(3)),
+        When(_fuzzy_title_q(tokens, prefix), then=Value(2)),
+        default=Value(1),
+        output_field=IntegerField(),
+    )
+
+
 def searchable_quizzes_queryset(user, query: str):
-    base = Quiz.objects.filter(title__icontains=query).exclude(folder__folder_type=FolderType.TRASH)
+    tokens = search_tokens(query)
+    if not tokens:
+        return Quiz.objects.none()
+    base = Quiz.objects.filter(_search_q(tokens)).exclude(folder__folder_type=FolderType.TRASH)
     return (
         base.filter(
             Q(folder__owner=user)
@@ -76,34 +133,66 @@ def searchable_quizzes_queryset(user, query: str):
         )
         .select_related("creator")
         .prefetch_related(active_grants_prefetch("creator"))
-        .annotate(questions_count=Count("questions"))
+        .annotate(questions_count=Count("questions"), search_rank=_search_rank(tokens))
+        .order_by("-search_rank", "-created_at")
         .distinct()
     )
 
 
 def grouped_search_quizzes(user, query: str, *, include_public: bool):
+    tokens = search_tokens(query)
+    if not tokens:
+        return {
+            "user_quizzes": [],
+            "shared_quizzes": [],
+            "group_quizzes": [],
+            "public_quizzes": [],
+        }
+
     active_quiz_filter = ~Q(folder__folder_type=FolderType.TRASH)
     active_shared_quiz_filter = ~Q(quiz__folder__folder_type=FolderType.TRASH)
-    user_quizzes = Quiz.objects.filter(active_quiz_filter, creator=user, title__icontains=query).select_related(
-        "creator"
+    search_filter = _search_q(tokens)
+    shared_search_filter = _search_q(tokens, prefix="quiz__")
+    rank = _search_rank(tokens)
+    shared_rank = _search_rank(tokens, prefix="quiz__")
+    user_quizzes = (
+        Quiz.objects.filter(active_quiz_filter, search_filter, creator=user)
+        .select_related("creator")
+        .annotate(search_rank=rank)
+        .order_by("-search_rank", "-created_at")[:SEARCH_RESULTS_LIMIT]
     )
-    shared_quizzes = SharedQuiz.objects.filter(
-        active_shared_quiz_filter,
-        user=user,
-        quiz__title__icontains=query,
-        quiz__visibility__gte=1,
-    ).select_related("quiz__creator")
-    group_quizzes = SharedQuiz.objects.filter(
-        active_shared_quiz_filter,
-        study_group__in=user.study_groups.all(),
-        quiz__title__icontains=query,
-        quiz__visibility__gte=1,
-    ).select_related("quiz__creator")
+    shared_quizzes = (
+        SharedQuiz.objects.filter(
+            active_shared_quiz_filter,
+            shared_search_filter,
+            user=user,
+            quiz__visibility__gte=1,
+        )
+        .select_related("quiz__creator")
+        .annotate(search_rank=shared_rank)
+        .order_by("-search_rank", "-quiz__created_at")[:SEARCH_RESULTS_LIMIT]
+    )
+    group_quizzes = (
+        SharedQuiz.objects.filter(
+            active_shared_quiz_filter,
+            shared_search_filter,
+            study_group__in=user.study_groups.all(),
+            quiz__visibility__gte=1,
+        )
+        .select_related("quiz__creator")
+        .annotate(search_rank=shared_rank)
+        .order_by("-search_rank", "-quiz__created_at")[:SEARCH_RESULTS_LIMIT]
+    )
     public_quizzes = Quiz.objects.none()
     if include_public:
-        public_quizzes = Quiz.objects.filter(
-            active_quiz_filter, not_guest_owned_q(), title__icontains=query, visibility__gte=PUBLIC_VISIBILITY
-        ).select_related("creator")
+        public_quizzes = (
+            Quiz.objects.filter(
+                active_quiz_filter, not_guest_owned_q(), search_filter, visibility__gte=PUBLIC_VISIBILITY
+            )
+            .select_related("creator")
+            .annotate(search_rank=rank)
+            .order_by("-search_rank", "-created_at")[:SEARCH_RESULTS_LIMIT]
+        )
     return {
         "user_quizzes": user_quizzes,
         "shared_quizzes": [share.quiz for share in shared_quizzes],
