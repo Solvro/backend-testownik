@@ -99,7 +99,7 @@ class StandardizedErrorsTests(APITestCase):
         response = self.client.get("/api/wrapped/global/")
 
         self.assertEqual(response.status_code, 404)
-        self.assert_standardized_error(response, "client_error", "not_found")
+        self.assert_standardized_error(response, "client_error", "wrapped_disabled")
 
     @override_settings(DEBUG=False)
     def test_unmatched_api_route(self):
