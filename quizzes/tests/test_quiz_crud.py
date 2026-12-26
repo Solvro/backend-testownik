@@ -4,13 +4,15 @@ Tests for Quiz CRUD operations including nested Question and Answer management.
 
 from datetime import timedelta
 
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 from oauth2_provider.models import AbstractApplication, AccessToken, get_application_model
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from quizzes.models import Answer, Folder, FolderType, Question, QuestionType, Quiz
+from quizzes.models import Answer, Folder, FolderType, Question, QuestionType, Quiz, QuizSession
 from users.models import User
 
 
@@ -152,6 +154,44 @@ class QuizCRUDTestCase(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         returned_ids = {item["id"] for item in response.data}
         self.assertEqual(returned_ids, {str(active_quiz.id)})
+
+    def test_list_last_used_at_is_the_users_latest_session(self):
+        used_quiz = Quiz.objects.create(title="Used", creator=self.user, folder=self.user.root_folder)
+        unused_quiz = Quiz.objects.create(title="Unused", creator=self.user, folder=self.user.root_folder)
+        now = timezone.now()
+        latest = now - timedelta(days=1)
+        for user, is_active, updated_at in (
+            (self.user, False, now - timedelta(days=5)),
+            (self.user, True, latest),
+            (self.other_user, True, now),
+        ):
+            session = QuizSession.objects.create(quiz=used_quiz, user=user, is_active=is_active)
+            QuizSession.objects.filter(id=session.id).update(updated_at=updated_at)
+
+        response = self.client.get(reverse("quiz-list"))
+
+        last_used = {item["id"]: item["last_used_at"] for item in response.data}
+        self.assertEqual(last_used, {str(used_quiz.id): latest, str(unused_quiz.id): None})
+
+    def test_list_query_count_does_not_scale_with_quizzes(self):
+        def add_quiz(number):
+            folder = Folder.objects.create(name=f"Folder {number}", owner=self.user, parent=self.user.root_folder)
+            quiz = Quiz.objects.create(title=f"Quiz {number}", creator=self.user, folder=folder)
+            QuizSession.objects.create(quiz=quiz, user=self.user, is_active=True)
+
+        url = reverse("quiz-list")
+        add_quiz(0)
+        self.client.get(url)
+        with CaptureQueriesContext(connection) as with_one_quiz:
+            self.client.get(url)
+
+        for number in range(1, 6):
+            add_quiz(number)
+        with CaptureQueriesContext(connection) as with_six_quizzes:
+            response = self.client.get(url)
+
+        self.assertEqual(len(response.data), 6)
+        self.assertEqual(len(with_six_quizzes), len(with_one_quiz))
 
     def test_retrieve_quiz_with_questions(self):
         """Test retrieving a single quiz includes nested questions."""
