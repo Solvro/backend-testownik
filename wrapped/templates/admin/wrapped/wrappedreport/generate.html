@@ -1,0 +1,28 @@
+{% extends "admin/base_site.html" %}
+
+{% block extrahead %}
+  {{ block.super }}
+  {{ form.media }}
+{% endblock %}
+
+{% block content %}
+  <form method="post" class="flex max-w-2xl flex-col gap-4">
+    {% csrf_token %}
+    {{ form.non_field_errors }}
+
+    {% for field in form %}
+      <div class="flex flex-col gap-2">
+        <label for="{{ field.id_for_label }}" class="font-semibold">{{ field.label }}</label>
+        {{ field }}
+        {% if field.help_text %}<p class="text-sm">{{ field.help_text }}</p>{% endif %}
+        {% for error in field.errors %}
+          <p class="text-sm text-red-600">{{ error }}</p>
+        {% endfor %}
+      </div>
+    {% endfor %}
+
+    <div>
+      <button type="submit" class="bg-primary-600 rounded-default px-3 py-2 font-medium text-white">Generate</button>
+    </div>
+  </form>
+{% endblock %}

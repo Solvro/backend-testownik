@@ -93,6 +93,12 @@ def _is_semester(term: Term) -> bool:
     return "-" in term.id  # e.g. 2024/25-Z vs the whole-year 2024/25
 
 
+def started_semesters() -> list[Term]:
+    """Semesters that there can be reports for, newest first."""
+    today = timezone.localdate()
+    return [t for t in real_terms() if _is_semester(t) and t.start_date <= today]
+
+
 def select_term(term_id: str | None = None) -> Term | None:
     """Resolve the term to generate for.
 
