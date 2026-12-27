@@ -661,6 +661,8 @@ class QuizMetaDataSerializer(serializers.ModelSerializer):
         return request and request.user.is_authenticated
 
     def get_last_used_at(self, obj: Quiz):
+        if hasattr(obj, "_last_used_at"):
+            return obj._last_used_at
         if self._is_authenticated():
             return obj.get_last_used_at(self.context.get("request").user)
 
@@ -684,8 +686,8 @@ class QuizMetaDataSerializer(serializers.ModelSerializer):
         return rating.score if rating else None
 
     def get_average_rating(self, obj: Quiz):
-        annotated = getattr(obj, "avg_rating", None)
-        return annotated if annotated is not None else obj.get_average_rating()
+        # The annotation is None for a quiz without ratings, so check that it exists, not its value.
+        return obj.avg_rating if hasattr(obj, "avg_rating") else obj.get_average_rating()
 
     def get_review_count(self, obj: Quiz):
         annotated = getattr(obj, "review_count", None)
