@@ -12,7 +12,7 @@ https://docs.djangoproject.com/en/5.0/ref/settings/
 
 import logging
 import os
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import dotenv
@@ -79,6 +79,12 @@ JWT_COOKIE_DOMAIN = os.getenv("JWT_COOKIE_DOMAIN", None)
 
 CORS_ALLOW_CREDENTIALS = True
 
+# Server-side quiz generation calls OpenAI and/or Anthropic, whichever has a key. The default model
+# (used by accounts that cannot choose one) must be an active entry in the AI model registry.
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
+QUIZ_GENERATION_MODEL = os.getenv("QUIZ_GENERATION_MODEL", os.getenv("OPENAI_QUIZ_MODEL", "gpt-5.6-luna"))
+
 # Application definition
 
 INSTALLED_APPS = [
@@ -113,6 +119,7 @@ INSTALLED_APPS = [
     "adrf",
     "drf_spectacular",
     "django_filters",
+    "drf_standardized_errors",
     "oauth2_provider",
     "mcp_server",
 ]
@@ -127,19 +134,32 @@ CONSTANCE_ADDITIONAL_FIELDS = {
             "required": False,
         },
     ],
+    "semester_id": [
+        "django.forms.RegexField",
+        {
+            "widget": "unfold.widgets.UnfoldAdminTextInputWidget",
+            "regex": r"^\d{4}/\d{2}-[ZL]$",
+        },
+    ],
 }
 
 CONSTANCE_CONFIG = {
     "MAINTENANCE_MODE": (False, "Is the site in maintenance mode?"),
     "WRAPPED_ENABLED": (
         False,
-        "Is Testownik Wrapped live? When off, the endpoint returns nothing even if reports exist.",
+        "Is the current Testownik Wrapped live? Reports for earlier terms stay available either way.",
     ),
+    "WRAPPED_CURRENT_TERM": (
+        "2026/27-Z",
+        "Term id of the current Wrapped. Earlier terms are the archive.",
+        "semester_id",
+    ),
+    "WRAPPED_OPENS_AT": (date(2027, 3, 1), "First day on which the current Wrapped can be opened."),
 }
 
 CONSTANCE_CONFIG_FIELDSETS = {
     "Maintenance Mode": ("MAINTENANCE_MODE",),
-    "Wrapped": ("WRAPPED_ENABLED",),
+    "Wrapped": ("WRAPPED_ENABLED", "WRAPPED_CURRENT_TERM", "WRAPPED_OPENS_AT"),
 }
 
 MIDDLEWARE = [
@@ -163,11 +183,20 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
     ],
-    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    "DEFAULT_SCHEMA_CLASS": "testownik_core.schema.APISchema",
     "DEFAULT_FILTER_BACKENDS": [
         "django_filters.rest_framework.DjangoFilterBackend",
         "rest_framework.filters.OrderingFilter",
     ],
+    "EXCEPTION_HANDLER": "drf_standardized_errors.handler.exception_handler",
+}
+
+DRF_STANDARDIZED_ERRORS = {
+    "ERROR_SCHEMAS": {
+        "401": "testownik_core.schema.AuthErrorResponseSerializer",
+        "403": "testownik_core.schema.AccessErrorResponseSerializer",
+    },
+    "EXCEPTION_FORMATTER_CLASS": "testownik_core.errors.APIExceptionFormatter",
 }
 
 if os.getenv("JWT_SECRET") is None and not DEBUG:
@@ -212,6 +241,8 @@ DATABASES = {
         "PASSWORD": os.environ.get("DB_PASSWORD", "password"),
         "HOST": os.environ.get("DB_HOST", "localhost"),
         "PORT": os.environ.get("DB_PORT", "5432"),
+        "CONN_MAX_AGE": 60,
+        "CONN_HEALTH_CHECKS": True,
     }
 }
 
@@ -331,15 +362,20 @@ SPECTACULAR_SETTINGS = spectacular.SPECTACULAR_SETTINGS
 
 # Durable background work (one queue per kind of task) is consumed by
 # `manage.py db_worker --backend background --queue-name '*'`.
-# In development it runs inline by default, so no separate worker is needed.
-# Keep the existing email task behavior on the default backend.
+# In development it runs inline by default, so no separate worker is needed; set
+# BACKGROUND_TASKS_INLINE=False to queue it (e.g. to watch quiz generation progress).
+BACKGROUND_TASKS_INLINE = os.getenv("BACKGROUND_TASKS_INLINE", str(DEBUG)).lower() in ("1", "true", "yes")
 TASKS = {
     "default": {
         "BACKEND": "django.tasks.backends.immediate.ImmediateBackend",
     },
     "background": {
-        "BACKEND": ("django.tasks.backends.immediate.ImmediateBackend" if DEBUG else "django_tasks_db.DatabaseBackend"),
-        "QUEUES": ["images"],
+        "BACKEND": (
+            "django.tasks.backends.immediate.ImmediateBackend"
+            if BACKGROUND_TASKS_INLINE
+            else "django_tasks_db.DatabaseBackend"
+        ),
+        "QUEUES": ["images", "ai", "emails"],
     },
 }
 

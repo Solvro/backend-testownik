@@ -152,21 +152,37 @@ def compute_stats(
     wrong = total_answers - correct
     percent = round(correct / total_answers * 100) if total_answers else 0
 
-    active_days = (answers.annotate(day=TruncDate("answered_at", tzinfo=_tz())).values("day").distinct().count()) or 1
-
-    # Rhythm.
-    by_hour = (
-        answers.annotate(hour=ExtractHour("answered_at", tzinfo=_tz()))
-        .values("hour")
+    # Rhythm: local days and hours, so clock changes keep every answer in its own hour.
+    by_day_and_hour = (
+        answers.annotate(
+            day=TruncDate("answered_at", tzinfo=_tz()),
+            hour=ExtractHour("answered_at", tzinfo=_tz()),
+        )
+        .values("day", "hour")
         .annotate(total=Count("id"), correct=Count("id", filter=Q(was_correct=True)))
     )
+    first_day = timezone.localdate(start)
+    last_day = timezone.localdate(end) - timedelta(days=1)
+    weeks = (last_day - first_day).days // 7 + 1
+    activity = {
+        "start": first_day.isoformat(),
+        "end": last_day.isoformat(),
+        "weeks": weeks,
+        # One value per week and hour: `week * 24 + hour`. The last week can be shorter.
+        "total": [0] * (weeks * 24),
+        "correct": [0] * (weeks * 24),
+    }
     totals = [0] * 24
     corrects = [0] * 24
-    for row in by_hour:
-        hour = row["hour"]
-        if hour is not None:
-            totals[hour] = row["total"]
-            corrects[hour] = row["correct"]
+    days = set()
+    for row in by_day_and_hour:
+        day, hour = row["day"], row["hour"]
+        days.add(day)
+        totals[hour] += row["total"]
+        corrects[hour] += row["correct"]
+        cell = (day - first_day).days // 7 * 24 + hour
+        activity["total"][cell] += row["total"]
+        activity["correct"][cell] += row["correct"]
     peak_count = max(totals)
     scale = peak_count or 1
     peak_hour = totals.index(peak_count) if peak_count else 22
@@ -238,7 +254,7 @@ def compute_stats(
                 )
             )
             people = impact["people"] or 0
-            if people > 0:
+            if people >= config.MIN_CREATOR_PEOPLE:
                 other_time = (
                     QuizSession.objects.filter(
                         quiz_id__in=own_quiz_ids,
@@ -258,7 +274,7 @@ def compute_stats(
     return {
         "study_minutes": round(total_seconds / 60),
         "sessions": sessions_count,
-        "active_days": active_days,
+        "active_days": len(days),
         "total_answers": total_answers,
         "answers_per_session": round(total_answers / sessions_count) if sessions_count else 0,
         "correct": correct,
@@ -268,6 +284,7 @@ def compute_stats(
         "hours": [round(t / scale * 100) for t in totals],
         "correct_hours": [round(c / scale * 100) for c in corrects],
         "peak_hour": peak_hour,
+        "activity": activity,
         **hardest,
         **creator,
         "top_quizzes": top_quizzes,

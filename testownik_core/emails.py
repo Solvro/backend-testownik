@@ -39,7 +39,6 @@ def send_email(
     from_email: str | None = None,
     reply_to: list[str] | None = None,
     fail_silently: bool = True,
-    connection=None,
 ) -> bool:
     """
     Send an email using the standardized base template.
@@ -61,8 +60,7 @@ def send_email(
         cta_description: Optional text description displayed below the CTA button.
         from_email: The sender's email address. Defaults to `settings.DEFAULT_FROM_EMAIL`.
         reply_to: A list of email addresses to set as Reply-To header.
-        fail_silently: If True, suppress exceptions raised during sending. Defaults to True.
-        connection: Optional email backend connection to use for sending.
+        fail_silently: If True, log exceptions raised during sending instead of raising them. Defaults to True.
 
     Returns:
         bool: True if the email was sent successfully, False otherwise.
@@ -105,14 +103,14 @@ def send_email(
         from_email=from_email,
         to=recipient_list,
         reply_to=reply_to,
-        connection=connection,
     )
     email.attach_alternative(html_message, "text/html")
 
     try:
-        return email.send(fail_silently=fail_silently) == 1
-    except Exception as e:
-        logger.error(f"Failed to send email to {recipient_list}: {e}")
+        # Never silence the backend itself: it would drop the error before it can be logged.
+        return email.send() == 1
+    except Exception:
+        logger.exception("Failed to send email to %s", recipient_list)
         if not fail_silently:
             raise
         return False

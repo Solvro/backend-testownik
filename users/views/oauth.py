@@ -10,11 +10,11 @@ from asgiref.sync import sync_to_async
 from django.contrib import messages
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import transaction
-from django.http import HttpResponseForbidden
 from django.shortcuts import redirect, resolve_url
 from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 from usos_api import USOSAPIException, USOSClient
@@ -123,9 +123,7 @@ class SolvroLoginView(APIView):
     )
     def get(self, request):
         params = parse_oauth_login_params(request)
-        error_response = validate_login_params(params)
-        if error_response is not None:
-            return error_response
+        validate_login_params(params)
 
         callback_url = add_query_params(
             request.build_absolute_uri("/api/authorize/"),
@@ -162,9 +160,7 @@ class UsosLoginView(AsyncAPIView):
     )
     async def get(self, request):
         params = parse_oauth_login_params(request)
-        error_response = validate_login_params(params)
-        if error_response is not None:
-            return error_response
+        validate_login_params(params)
 
         # USOS answers "Invalid signature" to any percent-encoded character in `oauth_callback`, so a
         # redirect with its own query string (an OAuth authorize URL) cannot travel in it. The redirect
@@ -461,7 +457,7 @@ def _usos_retry_or_error(request, redirect_url: str, jwt: bool, *, error: str):
 
     if jwt:
         return redirect(add_query_params(redirect_url, {"error": error}))
-    return HttpResponseForbidden()
+    raise PermissionDenied("Authorization failed.")
 
 
 async def update_user_data_from_usos(client=None, access_token=None, access_token_secret=None):

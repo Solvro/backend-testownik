@@ -36,6 +36,8 @@ class WrappedReportAdmin(ModelAdmin):
     )
     autocomplete_fields = ("user", "term")
     readonly_fields = ("generated_at",)
+    # A detailed log of when someone studies; staff do not need it.
+    exclude = ("activity",)
     ordering = ("-generated_at",)
     inlines = [WrappedTopQuizInline]
 

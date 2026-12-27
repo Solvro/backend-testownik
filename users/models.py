@@ -8,7 +8,7 @@ from django.contrib.auth.base_user import BaseUserManager
 from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin
 from django.core.validators import MinValueValidator
 from django.db import models
-from django.db.models import BooleanField
+from django.db.models import BooleanField, F, Q
 from django.utils.timezone import now
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
@@ -26,6 +26,19 @@ class AccountLevel(models.TextChoices):
     BASIC = "basic", "Basic"
     SILVER = "silver", "Silver"
     GOLD = "gold", "Gold"
+
+
+class AccountLevelGrantSource(models.TextChoices):
+    ADMIN = "admin", "Admin"
+    REWARD = "reward", "Reward"
+    GIVEAWAY = "giveaway", "Giveaway"
+
+
+ACCOUNT_LEVEL_CACHE_ATTRS = (
+    "_account_level_state_cache",
+    "_active_account_level_grants",
+    "_effective_account_level",
+)
 
 
 SEX_TO_GENDER = {
@@ -80,12 +93,6 @@ class User(AbstractBaseUser, PermissionsMixin):
         choices=AccountType.choices,
         default=AccountType.EMAIL,
         help_text="Determines the user's account type and associated permissions",
-    )
-    account_level = models.CharField(
-        max_length=10,
-        choices=AccountLevel.choices,
-        default=AccountLevel.BASIC,
-        help_text="Represents the user's account level tier",
     )
     student_number = models.CharField(max_length=6, blank=True)
     usos_id = models.IntegerField(null=True, blank=True)
@@ -236,6 +243,13 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     def get_full_name(self):
         return self.full_name
+
+    def refresh_from_db(self, using=None, fields=None, from_queryset=None):
+        super().refresh_from_db(using=using, fields=fields, from_queryset=from_queryset)
+        if fields is None or "account_level_grants" in fields:
+            for attr in ACCOUNT_LEVEL_CACHE_ATTRS:
+                if hasattr(self, attr):
+                    delattr(self, attr)
 
 
 class UserSettings(models.Model):
@@ -411,3 +425,69 @@ class EmailLoginToken(models.Model):
     def add_retry(self):
         self.retry_count += 1
         self.save()
+
+
+class AccountLevelGrant(models.Model):
+    """
+    A Silver/Gold level granted to a user.
+
+    A grant is active while `revoked_at IS NULL` and `starts_at <= now < expires_at`;
+    `expires_at = NULL` means it never expires (an indefinite/permanent grant).
+    The effective level of a user is the highest of all active grants, or `basic` if none are active.
+    Grants never replace each other and are kept for audit history when expired or revoked.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="account_level_grants")
+    level = models.CharField(
+        max_length=10,
+        choices=AccountLevel.choices,
+        help_text="Granted level. Only silver and gold are allowed.",
+    )
+    source = models.CharField(max_length=20, choices=AccountLevelGrantSource.choices)
+    source_ref = models.CharField(
+        max_length=100,
+        null=True,
+        blank=True,
+        help_text="Reference to the source of the grant.",
+    )
+    reason = models.CharField(max_length=500, blank=True)
+    starts_at = models.DateTimeField(default=now)
+    expires_at = models.DateTimeField(null=True, blank=True, help_text="Empty means the grant never expires.")
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name="created_account_level_grants"
+    )
+    revoked_at = models.DateTimeField(null=True, blank=True, help_text="When the grant was revoked early.")
+    revoked_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name="revoked_account_level_grants"
+    )
+    revoked_reason = models.CharField(max_length=500, blank=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        indexes = [models.Index(fields=["user", "revoked_at", "expires_at"], name="account_grant_user_active_idx")]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(level__in=[AccountLevel.SILVER, AccountLevel.GOLD]),
+                name="account_grant_level_not_basic",
+            ),
+            models.CheckConstraint(
+                condition=Q(expires_at__isnull=True) | Q(expires_at__gt=F("starts_at")),
+                name="account_grant_expires_after_start",
+            ),
+            models.UniqueConstraint(
+                fields=["source", "source_ref"],
+                condition=Q(source_ref__isnull=False) & ~Q(source_ref=""),
+                name="account_grant_unique_source_ref",
+            ),
+        ]
+        permissions = [("manage_account_levels", "Can manage account levels")]
+
+    def __str__(self):
+        status = (
+            f"revoked {self.revoked_at.isoformat()}"
+            if self.revoked_at
+            else (f"until {self.expires_at.isoformat()}" if self.expires_at else "indefinite")
+        )
+        return f"{self.level} for {self.user_id} ({status})"

@@ -2,14 +2,19 @@
 
 The season window and labels are derived from `users.Term` (never hardcoded).
 
-Whether Wrapped is live is controlled by the `WRAPPED_ENABLED` constance flag,
-not a date, so it can be toggled without a deploy.
+Which term is the current Wrapped, when it opens and whether it is live are
+constance settings, so they can be changed without a deploy. Earlier terms are
+the archive and stay available.
 """
 
 from __future__ import annotations
 
 import re
 from datetime import date
+from enum import StrEnum
+
+from constance import config as constance_config
+from django.utils import timezone
 
 from users.models import Term
 
@@ -24,11 +29,14 @@ COMPOSITE_WEIGHTS = {
 
 TOP_QUIZZES_LIMIT = 5
 
+# With fewer people, creator impact would describe the activity of individuals.
+MIN_CREATOR_PEOPLE = 5
+
 # --- Terms ------------------------------------------------------------------
 
 # Real academic term ids look like "2024/25-Z", "2024/25-L" or "2024/25".
 # Bookkeeping terms (WINDYKACJA, BO-JSOS, …) don't match and are ignored.
-REAL_TERM_ID = re.compile(r"^\d{4}/\d{2}(-[ZL])?$")
+REAL_TERM_ID = re.compile(r"^(\d{4})/\d{2}(?:-([ZL]))?$")
 
 _PL_MONTHS = [
     "sty",
@@ -48,6 +56,31 @@ _PL_MONTHS = [
 
 def is_real_term(term_id: str) -> bool:
     return bool(REAL_TERM_ID.match(term_id or ""))
+
+
+class Availability(StrEnum):
+    OPEN = "open"
+    NOT_OPEN = "not_open"
+    DISABLED = "disabled"
+
+
+def _term_order(term_id: str) -> tuple[int, int]:
+    """Chronological key. The winter semester (Z) comes before the summer one (L)."""
+    match = REAL_TERM_ID.match(term_id)
+    if match is None:
+        raise ValueError(f"Not an academic term id: {term_id!r}")
+    return int(match[1]), {"Z": 0, "L": 1, None: 2}[match[2]]
+
+
+def availability(term_id: str) -> Availability:
+    """Whether reports for a real term may be shown now."""
+    order = _term_order(term_id)
+    current = _term_order(constance_config.WRAPPED_CURRENT_TERM)
+    if order < current:
+        return Availability.OPEN
+    if order > current or timezone.localdate() < constance_config.WRAPPED_OPENS_AT:
+        return Availability.NOT_OPEN
+    return Availability.OPEN if constance_config.WRAPPED_ENABLED else Availability.DISABLED
 
 
 def real_terms():

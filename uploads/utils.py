@@ -43,7 +43,8 @@ def process_uploaded_image(image_file):
     if image_file.size > MAX_FILE_SIZE:
         raise ValidationError(
             f"File too large. Maximum size is {MAX_FILE_SIZE // (1024 * 1024)}MB, "
-            f"got {image_file.size / (1024 * 1024):.1f}MB."
+            f"got {image_file.size / (1024 * 1024):.1f}MB.",
+            code="file_too_large",
         )
 
     try:
@@ -57,7 +58,10 @@ def process_uploaded_image(image_file):
 
     detected_format = img.format
     if detected_format not in FORMAT_TO_MIME:
-        raise ValidationError(f"Unsupported image format '{detected_format}'. Allowed: JPEG, PNG, GIF, WEBP, AVIF.")
+        raise ValidationError(
+            f"Unsupported image format '{detected_format}'. Allowed: JPEG, PNG, GIF, WEBP, AVIF.",
+            code="unsupported_format",
+        )
 
     is_animated = getattr(img, "is_animated", False) or (hasattr(img, "n_frames") and img.n_frames > 1)
 

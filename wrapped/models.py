@@ -48,6 +48,11 @@ class WrappedReport(models.Model):
     hours = models.JSONField(default=list)
     correct_hours = models.JSONField(default=list)
     peak_hour = models.PositiveIntegerField(default=0)
+    activity = models.JSONField(
+        null=True,
+        blank=True,
+        help_text="Answers per week of the term and hour of the day. Null in reports made before it was added.",
+    )
 
     # Rank display
     top_percent = models.PositiveIntegerField(default=0)
@@ -115,8 +120,9 @@ class WrappedReport(models.Model):
         return {
             "is_empty": False,
             "is_global": self.is_global,
+            "term": self.term_id,
             "season": config.season_block(self.term, timezone.localdate(self.generated_at)),
-            "study_time": {"total_minutes": self.study_minutes},
+            "study_time": {"total_minutes": self.study_minutes, "active_days": self.active_days},
             "volume": {
                 "total_answers": self.total_answers,
                 "sessions": self.sessions,
@@ -133,6 +139,7 @@ class WrappedReport(models.Model):
                 "correct_hours": self.correct_hours,
                 "peak_hour": self.peak_hour,
             },
+            "activity": self.activity,
             "top_quizzes": [tq.as_dict() for tq in self.top_quizzes.all()],
             "hardest_question": hardest,
             "creator_impact": creator,

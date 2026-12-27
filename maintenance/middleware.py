@@ -1,6 +1,7 @@
 from constance import config
-from django.http import JsonResponse
 from django.shortcuts import HttpResponse
+
+from testownik_core.errors import api_error
 
 
 class MaintenanceModeMiddleware:
@@ -21,8 +22,8 @@ class MaintenanceModeMiddleware:
             return self.get_response(request)
 
         if config.MAINTENANCE_MODE:
-            if request.headers.get("Content-Type") == "text/plain":
-                return JsonResponse({"detail": "Service is unavailable"}, status=503)
+            if request.path_info.startswith("/api/"):
+                return api_error(503, "maintenance", "Service unavailable.")
             return HttpResponse("Service unavailable", status=503)
 
         return self.get_response(request)

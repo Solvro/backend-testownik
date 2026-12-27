@@ -36,7 +36,7 @@ class CustomTokenObtainPairView(TokenObtainPairView):
                     "message": {"type": "string"},
                 },
             },
-            401: OpenApiResponse(description="No active account found with the given credentials."),
+            401: OpenApiResponse(description="Invalid credentials or banned account (user_banned)."),
             404: OpenApiResponse(description="Not found."),
         },
         examples=[
@@ -93,7 +93,7 @@ class CustomTokenRefreshView(TokenRefreshView):
                     "message": {"type": "string"},
                 },
             },
-            401: OpenApiResponse(description="Invalid or expired refresh token."),
+            401: OpenApiResponse(description="Invalid or expired refresh token, or banned account (user_banned)."),
             404: OpenApiResponse(description="Not found."),
         },
         examples=[

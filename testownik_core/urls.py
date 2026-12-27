@@ -4,7 +4,8 @@ from django.contrib import admin
 from django.urls import include, path, re_path
 from django.utils.module_loading import import_string
 from django.views.generic import TemplateView
-from drf_spectacular.utils import extend_schema
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import extend_schema, extend_schema_view
 from drf_spectacular.views import (
     SpectacularAPIView,
     SpectacularRedocView,
@@ -36,16 +37,21 @@ def status(request):
     return Response({"status": "ok"})
 
 
-MCPServerStreamableHttpView.__doc__ = """Endpoint for MCP server communication. 
-Supports streaming responses and is designed to handle long-lived connections for real-time interactions. 
-This endpoint is used by the MCP server to manage sessions and facilitate communication between clients and the server.
-"""
+@extend_schema_view(
+    get=extend_schema(responses={(200, "text/event-stream"): OpenApiTypes.STR}),
+    post=extend_schema(request=OpenApiTypes.OBJECT, responses={200: OpenApiTypes.OBJECT, 202: None}),
+    delete=extend_schema(responses={(200, "text/plain"): OpenApiTypes.STR}),
+)
+class MCPView(MCPServerStreamableHttpView):
+    """Streamable HTTP transport for MCP sessions and JSON-RPC messages."""
 
 
-mcp_view = MCPServerStreamableHttpView.as_view(
+mcp_view = MCPView.as_view(
     permission_classes=([IsAuthenticated] if getattr(settings, "DJANGO_MCP_AUTHENTICATION_CLASSES", None) else []),
     authentication_classes=[import_string(cls) for cls in getattr(settings, "DJANGO_MCP_AUTHENTICATION_CLASSES", [])],
 )
+
+handler404 = "testownik_core.errors.not_found"
 
 base_urlpatterns = [
     path("", ApiIndexView.as_view(), name="api_index"),
