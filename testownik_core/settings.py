@@ -12,7 +12,7 @@ https://docs.djangoproject.com/en/5.0/ref/settings/
 
 import logging
 import os
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import dotenv
@@ -134,19 +134,32 @@ CONSTANCE_ADDITIONAL_FIELDS = {
             "required": False,
         },
     ],
+    "semester_id": [
+        "django.forms.RegexField",
+        {
+            "widget": "unfold.widgets.UnfoldAdminTextInputWidget",
+            "regex": r"^\d{4}/\d{2}-[ZL]$",
+        },
+    ],
 }
 
 CONSTANCE_CONFIG = {
     "MAINTENANCE_MODE": (False, "Is the site in maintenance mode?"),
     "WRAPPED_ENABLED": (
         False,
-        "Is Testownik Wrapped live? When off, the endpoint returns nothing even if reports exist.",
+        "Is the current Testownik Wrapped live? Reports for earlier terms stay available either way.",
     ),
+    "WRAPPED_CURRENT_TERM": (
+        "2026/27-Z",
+        "Term id of the current Wrapped. Earlier terms are the archive.",
+        "semester_id",
+    ),
+    "WRAPPED_OPENS_AT": (date(2027, 3, 1), "First day on which the current Wrapped can be opened."),
 }
 
 CONSTANCE_CONFIG_FIELDSETS = {
     "Maintenance Mode": ("MAINTENANCE_MODE",),
-    "Wrapped": ("WRAPPED_ENABLED",),
+    "Wrapped": ("WRAPPED_ENABLED", "WRAPPED_CURRENT_TERM", "WRAPPED_OPENS_AT"),
 }
 
 MIDDLEWARE = [
