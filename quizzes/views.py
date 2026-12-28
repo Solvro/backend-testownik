@@ -16,7 +16,6 @@ from drf_spectacular.utils import (
     extend_schema,
     extend_schema_view,
 )
-from oauth2_provider.contrib.rest_framework import OAuth2Authentication
 from rest_framework import generics, mixins, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import (
@@ -338,10 +337,7 @@ class SearchQuizzesView(APIView):
 class QuizViewSet(viewsets.ModelViewSet):
     queryset = Quiz.objects.all()
     serializer_class = QuizSerializer
-    authentication_classes = [
-        OAuth2Authentication,
-        *resolve_default_authentication_classes(),
-    ]
+    authentication_classes = resolve_default_authentication_classes()
     permission_classes = [
         permissions.IsAuthenticatedOrReadOnly,
         HasOAuthQuizScopeForMethods,

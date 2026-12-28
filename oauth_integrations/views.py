@@ -331,6 +331,13 @@ class AuthorizedAppsViewSet(mixins.ListModelMixin, mixins.DestroyModelMixin, vie
     serializer_class = AuthorizedAppSerializer
     lookup_url_kwarg = "client_id"
 
+    def check_permissions(self, request):
+        super().check_permissions(request)
+        if isinstance(request.auth, AccessToken) and (
+            request.auth.application is None or request.auth.application.client_id != "testownik-mobile"
+        ):
+            raise PermissionDenied("Managing connected apps requires the Testownik app.")
+
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
             return AccessToken.objects.none()
