@@ -1,5 +1,6 @@
 """Scoped OAuth access to the existing REST API, alongside browser JWT sessions."""
 
+from drf_spectacular.contrib.rest_framework_simplejwt import SimpleJWTScheme
 from oauth2_provider.contrib.rest_framework import OAuth2Authentication
 from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
 from rest_framework_simplejwt.authentication import JWTAuthentication
@@ -76,7 +77,7 @@ class APIBearerAuthentication(JWTAuthentication):
             return result
         result = OAuth2Authentication().authenticate(request)
         if result is None:
-            raise AuthenticationFailed("Invalid or expired OAuth access token.")
+            raise AuthenticationFailed("Invalid or expired OAuth access token.", code="token_not_valid")
         user, token = result
         if not user.is_active or user.is_banned:
             raise AuthenticationFailed("Account is unavailable.")
@@ -84,3 +85,7 @@ class APIBearerAuthentication(JWTAuthentication):
         if scope is None or not token.allow_scopes([scope]):
             raise PermissionDenied("The OAuth grant does not allow this operation.")
         return result
+
+
+class APIBearerAuthenticationScheme(SimpleJWTScheme):
+    target_class = "oauth_integrations.authentication.APIBearerAuthentication"
